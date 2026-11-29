@@ -589,6 +589,7 @@ export function WhoIsInPanel({ currentUserId, isAdmin = false }: { currentUserId
     <>
       {/* Topbar button */}
       <button
+        type="button"
         onClick={() => {
           void unlockNotificationSound();
           setOpen(o => !o);
@@ -598,7 +599,8 @@ export function WhoIsInPanel({ currentUserId, isAdmin = false }: { currentUserId
             ? 'bg-(--rs-primary-50) border-(--rs-primary-300) text-(--rs-primary-700)'
             : 'border-(--rs-neutral-grey-200) text-(--rs-neutral-grey-600) hover:border-(--rs-primary-300) hover:text-(--rs-primary-600)'
         }`}
-        aria-label="Who's in"
+        aria-label="Who's In"
+        title="Who's In"
       >
         {/* Status dot — green when someone is in, grey otherwise */}
         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
