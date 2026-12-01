@@ -11,6 +11,25 @@ import { removeUserFromAllProjects } from '@/lib/tickets';
 
 export const runtime = 'nodejs';
 
+function noStoreRoute<Args extends unknown[]>(handler: (...args: Args) => Promise<Response>) {
+  const wrapped = route(handler);
+  return async (...args: Args): Promise<Response> => {
+    const res = await wrapped(...args);
+    res.headers.set('Cache-Control', 'private, no-store');
+    return res;
+  };
+}
+
+function parseTextField(
+  raw: unknown,
+  label: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: '' };
+  if (typeof raw !== 'string') return { ok: false, error: `${label} must be a string` };
+  if (raw.includes('\u0000')) return { ok: false, error: `${label} contains invalid characters` };
+  return { ok: true, value: raw.trim() };
+}
+
 // Normalize a raw tool_access value (from a DB row) to a clean string[].
 function readToolAccess(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter(isGateableToolKey) : [];
@@ -27,7 +46,8 @@ function parseToolAccess(raw: unknown): string[] | null {
 // undefined-as-error. Lenient: trusts the HTML date input format.
 function parseDate(raw: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
-  const s = String(raw).trim();
+  if (typeof raw !== 'string') return { ok: false, error: 'Dates must be YYYY-MM-DD' };
+  const s = raw.trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return { ok: false, error: 'Dates must be YYYY-MM-DD' };
   return { ok: true, value: s };
 }
@@ -35,7 +55,8 @@ function parseDate(raw: unknown): { ok: true; value: string | null } | { ok: fal
 // Optional Google Drive (or any https) link.
 function parseDriveUrl(raw: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
-  const s = String(raw).trim();
+  if (typeof raw !== 'string' || raw.includes('\u0000')) return { ok: false, error: 'Drive link must be a valid URL' };
+  const s = raw.trim();
   try {
     const u = new URL(s);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: 'Drive link must be an http(s) URL' };
@@ -82,7 +103,8 @@ function parseApprovedHours(raw: unknown): { ok: true; value: number } | { ok: f
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 function parseHhmm(raw: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
-  const s = String(raw).trim();
+  if (typeof raw !== 'string') return { ok: false, error: 'Schedule time must be HH:MM (24-hour)' };
+  const s = raw.trim();
   if (!HHMM_RE.test(s)) return { ok: false, error: 'Schedule time must be HH:MM (24-hour)' };
   return { ok: true, value: s };
 }
@@ -110,7 +132,7 @@ const getCachedUserRows = unstable_cache(
     const admin = createAdminClient();
     const { data, error } = await admin
       .from('users')
-      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
       .order('name');
     if (error) throw new Error(`getCachedUserRows: ${error.message}`);
     return data ?? [];
@@ -119,7 +141,7 @@ const getCachedUserRows = unstable_cache(
   { revalidate: 300, tags: [USERS_LIST_TAG] },
 );
 
-export const GET = route(async () => {
+export const GET = noStoreRoute(async () => {
   await requireAdmin();
 
   const allUsers = await getCachedUserRows();
@@ -135,6 +157,7 @@ export const GET = route(async () => {
     memberCode:    u.member_code,
     hourlyRateUsd: u.hourly_rate_usd == null ? null : Number(u.hourly_rate_usd),
     isActive:      Boolean(u.is_active),
+    apiAccessEnabled: Boolean(u.api_access_enabled ?? true),
     toolAccess:    readToolAccess(u.tool_access),
     dateOfBirth:   u.date_of_birth ?? null,
     startDate:     u.start_date ?? null,
@@ -150,19 +173,26 @@ export const GET = route(async () => {
 });
 
 // POST — create a new user in Supabase Auth + public.users
-export const POST = route(async (req: Request) => {
+export const POST = noStoreRoute(async (req: Request) => {
   const session = await requireAdmin();
   await enforceRateLimit({ key: keyByUser('admin-users-write', session.id), limit: 30, windowSeconds: 60 });
 
-  let body: {
-    email?: string;
-    password?: string;
-    name?: string;
-    username?: string;
-    role?: string;
-    team?: string;
-    jobTitle?: string;
-    memberCode?: string;
+  let rawBody: unknown;
+  try { rawBody = await req.json(); } catch {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+  const body = rawBody as {
+    email?: unknown;
+    password?: unknown;
+    name?: unknown;
+    username?: unknown;
+    role?: unknown;
+    team?: unknown;
+    jobTitle?: unknown;
+    memberCode?: unknown;
     hourlyRateUsd?: number | string | null;
     dateOfBirth?: string | null;
     startDate?: string | null;
@@ -171,22 +201,31 @@ export const POST = route(async (req: Request) => {
     approvedHoursPerWeek?: number | string | null;
     schedulePhtStart?: string | null;
     schedulePhtEnd?: string | null;
-  } = {};
-  try { body = await req.json(); } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  };
 
-  // These fields are optional on PATCH (partial edits) but required when
-  // creating a brand-new user — enforce presence before the shared parsers,
-  // which otherwise treat an empty value as "clear"/"default".
-  if (!body.jobTitle?.trim()) return NextResponse.json({ error: 'Job title is required' }, { status: 400 });
-  if (!body.team?.trim()) return NextResponse.json({ error: 'Department is required' }, { status: 400 });
+  const jobTitleParsed = parseTextField(body.jobTitle, 'Job title');
+  if (!jobTitleParsed.ok) return NextResponse.json({ error: jobTitleParsed.error }, { status: 400 });
+  if (!jobTitleParsed.value) return NextResponse.json({ error: 'Job title is required' }, { status: 400 });
+
+  const teamParsed = parseTextField(body.team, 'Department');
+  if (!teamParsed.ok) return NextResponse.json({ error: teamParsed.error }, { status: 400 });
+  if (!teamParsed.value) return NextResponse.json({ error: 'Department is required' }, { status: 400 });
+
   if (body.approvedHoursPerWeek === undefined || body.approvedHoursPerWeek === null || body.approvedHoursPerWeek === '') {
     return NextResponse.json({ error: 'Approved hours per week is required' }, { status: 400 });
   }
-  if (!body.schedulePhtStart?.trim()) return NextResponse.json({ error: 'Schedule start is required' }, { status: 400 });
-  if (!body.schedulePhtEnd?.trim()) return NextResponse.json({ error: 'Schedule end is required' }, { status: 400 });
-  if (!body.driveUrl?.trim()) return NextResponse.json({ error: 'Google Drive link is required' }, { status: 400 });
+
+  const phtStartRaw = parseTextField(body.schedulePhtStart, 'Schedule start');
+  if (!phtStartRaw.ok) return NextResponse.json({ error: phtStartRaw.error }, { status: 400 });
+  if (!phtStartRaw.value) return NextResponse.json({ error: 'Schedule start is required' }, { status: 400 });
+
+  const phtEndRaw = parseTextField(body.schedulePhtEnd, 'Schedule end');
+  if (!phtEndRaw.ok) return NextResponse.json({ error: phtEndRaw.error }, { status: 400 });
+  if (!phtEndRaw.value) return NextResponse.json({ error: 'Schedule end is required' }, { status: 400 });
+
+  const driveRaw = parseTextField(body.driveUrl, 'Google Drive link');
+  if (!driveRaw.ok) return NextResponse.json({ error: driveRaw.error }, { status: 400 });
+  if (!driveRaw.value) return NextResponse.json({ error: 'Google Drive link is required' }, { status: 400 });
 
   const rate = parseHourlyRate(body.hourlyRateUsd);
   if (!rate.ok) return NextResponse.json({ error: rate.error }, { status: 400 });
@@ -196,23 +235,36 @@ export const POST = route(async (req: Request) => {
   if (!start.ok) return NextResponse.json({ error: `Start date: ${start.error}` }, { status: 400 });
   const end = parseDate(body.endDate);
   if (!end.ok) return NextResponse.json({ error: `End date: ${end.error}` }, { status: 400 });
-  const drive = parseDriveUrl(body.driveUrl);
+  const drive = parseDriveUrl(driveRaw.value);
   if (!drive.ok) return NextResponse.json({ error: drive.error }, { status: 400 });
   const approvedHours = parseApprovedHours(body.approvedHoursPerWeek);
   if (!approvedHours.ok) return NextResponse.json({ error: approvedHours.error }, { status: 400 });
-  const phtStart = parseHhmm(body.schedulePhtStart);
+  const phtStart = parseHhmm(phtStartRaw.value);
   if (!phtStart.ok) return NextResponse.json({ error: `Schedule start: ${phtStart.error}` }, { status: 400 });
-  const phtEnd = parseHhmm(body.schedulePhtEnd);
+  const phtEnd = parseHhmm(phtEndRaw.value);
   if (!phtEnd.ok) return NextResponse.json({ error: `Schedule end: ${phtEnd.error}` }, { status: 400 });
 
-  const email    = body.email?.trim().toLowerCase() ?? '';
-  const password = body.password?.trim() ?? '';
-  const name     = body.name?.trim() ?? '';
-  const username = body.username?.trim().toLowerCase() ?? '';
-  const role     = body.role?.trim() || 'ic';
-  const team     = body.team?.trim() || null;
-  const memberCode = body.memberCode?.trim() || null;
-  const jobTitle = body.jobTitle?.trim() || null;
+  const emailParsed = parseTextField(body.email, 'Email');
+  if (!emailParsed.ok) return NextResponse.json({ error: emailParsed.error }, { status: 400 });
+  const passwordParsed = parseTextField(body.password, 'Password');
+  if (!passwordParsed.ok) return NextResponse.json({ error: passwordParsed.error }, { status: 400 });
+  const nameParsed = parseTextField(body.name, 'Full name');
+  if (!nameParsed.ok) return NextResponse.json({ error: nameParsed.error }, { status: 400 });
+  const usernameParsed = parseTextField(body.username, 'Username');
+  if (!usernameParsed.ok) return NextResponse.json({ error: usernameParsed.error }, { status: 400 });
+  const roleParsed = parseTextField(body.role, 'Role');
+  if (!roleParsed.ok) return NextResponse.json({ error: roleParsed.error }, { status: 400 });
+  const memberCodeParsed = parseTextField(body.memberCode, 'Member code');
+  if (!memberCodeParsed.ok) return NextResponse.json({ error: memberCodeParsed.error }, { status: 400 });
+
+  const email    = emailParsed.value.toLowerCase();
+  const password = passwordParsed.value;
+  const name     = nameParsed.value;
+  const username = usernameParsed.value.toLowerCase();
+  const role     = roleParsed.value || 'ic';
+  const team     = teamParsed.value || null;
+  const memberCode = memberCodeParsed.value || null;
+  const jobTitle = jobTitleParsed.value || null;
   // Default Access: pre-fill tool access from role + department (admin tweaks after).
   const autoToolAccess = defaultToolAccess(normalizeRole(role), team);
 
@@ -251,7 +303,8 @@ export const POST = route(async (req: Request) => {
     if (error) {
       const alreadyExists = error.message.toLowerCase().includes('already') || error.message.includes('exists');
       if (!alreadyExists) {
-        return NextResponse.json({ error: `Supabase Auth error: ${error.message}` }, { status: 500 });
+        console.error('[admin/users] auth createUser failed:', error);
+        return NextResponse.json({ error: 'Failed to create login account' }, { status: 500 });
       }
       // A real profile with this email → genuine duplicate.
       const { data: existingProfile } = await admin.from('users').select('id').eq('email', email).maybeSingle();
@@ -269,15 +322,16 @@ export const POST = route(async (req: Request) => {
       }
       const { error: fixErr } = await admin.auth.admin.updateUserById(orphan.id, { password, email_confirm: true });
       if (fixErr) {
-        return NextResponse.json({ error: `Could not recover the existing auth account: ${fixErr.message}` }, { status: 500 });
+        console.error('[admin/users] auth account recovery failed:', fixErr);
+        return NextResponse.json({ error: 'Failed to recover existing login account' }, { status: 500 });
       }
       authUserId = orphan.id;
     } else {
       authUserId = data.user.id;
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json({ error: msg }, { status: 500 });
+    console.error('[admin/users] auth setup failed:', err);
+    return NextResponse.json({ error: 'Failed to create login account' }, { status: 500 });
   }
 
   // 2. Insert into public.users
@@ -308,7 +362,7 @@ export const POST = route(async (req: Request) => {
         created_at: now,
         updated_at: now,
       })
-      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
       .single();
 
     if (dbErr) throw new Error(dbErr.message);
@@ -338,6 +392,7 @@ export const POST = route(async (req: Request) => {
         memberCode:    inserted.member_code,
         hourlyRateUsd: inserted.hourly_rate_usd == null ? null : Number(inserted.hourly_rate_usd),
         isActive:      Boolean(inserted.is_active),
+        apiAccessEnabled: Boolean(inserted.api_access_enabled ?? true),
         toolAccess:    readToolAccess(inserted.tool_access),
         dateOfBirth:   inserted.date_of_birth ?? null,
         startDate:     inserted.start_date ?? null,
@@ -357,11 +412,12 @@ export const POST = route(async (req: Request) => {
     if (msg.includes('users_email_unique') || msg.includes('unique')) {
       return NextResponse.json({ error: 'Email or username already in use' }, { status: 409 });
     }
+    console.error('[admin/users] db insert failed:', err);
     return NextResponse.json({ error: 'Failed to create user in database' }, { status: 500 });
   }
 });
 
-export const PATCH = route(async (req: Request) => {
+export const PATCH = noStoreRoute(async (req: Request) => {
   const session = await requireAdmin();
   await enforceRateLimit({ key: keyByUser('admin-users-write', session.id), limit: 30, windowSeconds: 60 });
 
@@ -389,7 +445,12 @@ export const PATCH = route(async (req: Request) => {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  if (!body.id) return NextResponse.json({ error: 'id is required' }, { status: 400 });
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+  if (typeof body.id !== 'number' || !Number.isInteger(body.id) || body.id <= 0 || body.id > 2147483647) {
+    return NextResponse.json({ error: 'id must be a valid positive integer' }, { status: 400 });
+  }
 
   // Admins can change their own role here; every other field on their own
   // account still must go through the profile page.
@@ -400,7 +461,7 @@ export const PATCH = route(async (req: Request) => {
     }
   }
 
-  if (body.role !== undefined && !VALID_ROLES.has(body.role)) {
+  if (body.role !== undefined && (typeof body.role !== 'string' || !VALID_ROLES.has(body.role))) {
     return NextResponse.json({ error: `Invalid role. Allowed: ${[...VALID_ROLES].join(', ')}` }, { status: 400 });
   }
   if (body.isActive !== undefined && body.isActive !== 0 && body.isActive !== 1) {
@@ -420,14 +481,21 @@ export const PATCH = route(async (req: Request) => {
   // (attendance, timesheets, tickets, …) references users.id, so renames
   // and email changes carry the user's history along with them.
   if (body.name !== undefined) {
-    const name = String(body.name ?? '').trim();
-    if (!name) return NextResponse.json({ error: 'Full name is required' }, { status: 400 });
-    if (name.length > 200) return NextResponse.json({ error: 'Full name is too long' }, { status: 400 });
-    updates.name = name;
+    const parsed = parseTextField(body.name, 'Full name');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    if (!parsed.value) return NextResponse.json({ error: 'Full name is required' }, { status: 400 });
+    if (parsed.value.length > 200) return NextResponse.json({ error: 'Full name is too long' }, { status: 400 });
+    updates.name = parsed.value;
   }
-  if (body.jobTitle !== undefined)      updates.job_title      = body.jobTitle?.trim() || null;
+  if (body.jobTitle !== undefined) {
+    const parsed = parseTextField(body.jobTitle, 'Job title');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    updates.job_title = parsed.value || null;
+  }
   if (body.username !== undefined) {
-    const username = String(body.username ?? '').trim().toLowerCase();
+    const parsed = parseTextField(body.username, 'Username');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    const username = parsed.value.toLowerCase();
     if (!USERNAME_RE.test(username)) {
       return NextResponse.json({ error: 'Username must be 2–64 chars: letters, numbers, _ . -' }, { status: 400 });
     }
@@ -435,14 +503,24 @@ export const PATCH = route(async (req: Request) => {
   }
   let newEmail: string | undefined;
   if (body.email !== undefined) {
-    newEmail = String(body.email ?? '').trim().toLowerCase();
+    const parsed = parseTextField(body.email, 'Email');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    newEmail = parsed.value.toLowerCase();
     if (!EMAIL_RE.test(newEmail)) return NextResponse.json({ error: 'Invalid email address' }, { status: 400 });
     updates.email = newEmail;
   }
   if (body.role !== undefined)          updates.role           = body.role;
   if (body.isActive !== undefined)      updates.is_active      = body.isActive;
-  if (body.team !== undefined)          updates.team           = body.team?.trim() || null;
-  if (body.memberCode !== undefined)    updates.member_code    = body.memberCode?.trim() || null;
+  if (body.team !== undefined) {
+    const parsed = parseTextField(body.team, 'Department');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    updates.team = parsed.value || null;
+  }
+  if (body.memberCode !== undefined) {
+    const parsed = parseTextField(body.memberCode, 'Member code');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    updates.member_code = parsed.value || null;
+  }
   if (toolAccessUpdate !== undefined)   updates.tool_access    = toolAccessUpdate;
   if (body.hourlyRateUsd !== undefined) {
     const rate = parseHourlyRate(body.hourlyRateUsd);
@@ -492,11 +570,19 @@ export const PATCH = route(async (req: Request) => {
   updates.updated_at = new Date().toISOString();
 
   const admin = createAdminClient();
-  const { data: before } = await admin
+  const { data: before, error: beforeErr } = await admin
     .from('users')
     .select('role, is_active, tool_access, name, username, email, job_title, team, member_code, hourly_rate_usd, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end')
     .eq('id', body.id)
     .maybeSingle();
+
+  if (beforeErr) {
+    console.error('[admin/users] before lookup failed:', beforeErr);
+    return NextResponse.json({ error: 'Failed to look up user' }, { status: 500 });
+  }
+  if (!before) {
+    return NextResponse.json({ error: 'User not found' }, { status: 404 });
+  }
 
   // Email change: getSession() resolves the signed-in Supabase Auth user to
   // public.users BY EMAIL, so the auth account's email must move in lockstep
@@ -513,8 +599,9 @@ export const PATCH = route(async (req: Request) => {
       const { error: authErr } = await admin.auth.admin.updateUserById(authUser.id, { email: newEmail, email_confirm: true });
       if (authErr) {
         const taken = /already|exists|registered/i.test(authErr.message);
+        if (!taken) console.error('[admin/users] auth email update failed:', authErr);
         return NextResponse.json(
-          { error: taken ? 'That email is already registered to another login account' : `Could not update login email: ${authErr.message}` },
+          { error: taken ? 'That email is already registered to another login account' : 'Failed to update login email' },
           { status: taken ? 409 : 500 },
         );
       }
@@ -543,18 +630,25 @@ export const PATCH = route(async (req: Request) => {
       } catch { /* best-effort */ }
     }
     const conflict = /unique|duplicate/i.test(updateError.message);
+    if (!conflict) {
+      console.error('[admin/users] update failed:', updateError);
+    }
     return NextResponse.json(
-      { error: conflict ? 'Another user already has that email or username' : updateError.message },
+      { error: conflict ? 'Another user already has that email or username' : 'Failed to update user' },
       { status: conflict ? 409 : 500 },
     );
   }
 
-  const { data: updated } = await admin
+  const { data: updated, error: updatedErr } = await admin
     .from('users')
-    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
     .eq('id', body.id)
     .maybeSingle();
 
+  if (updatedErr) {
+    console.error('[admin/users] post-update read failed:', updatedErr);
+    return NextResponse.json({ error: 'Failed to load updated user' }, { status: 500 });
+  }
   if (!updated) return NextResponse.json({ error: 'User not found' }, { status: 404 });
 
   if (before) {
@@ -607,6 +701,7 @@ export const PATCH = route(async (req: Request) => {
       memberCode:    updated.member_code,
       hourlyRateUsd: updated.hourly_rate_usd == null ? null : Number(updated.hourly_rate_usd),
       isActive:      Boolean(updated.is_active),
+      apiAccessEnabled: Boolean(updated.api_access_enabled ?? true),
       toolAccess:    readToolAccess(updated.tool_access),
       dateOfBirth:   updated.date_of_birth ?? null,
       startDate:     updated.start_date ?? null,

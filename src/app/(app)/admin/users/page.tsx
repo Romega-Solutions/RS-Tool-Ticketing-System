@@ -12,7 +12,7 @@ export default async function AdminUsersPage() {
   const admin = createAdminClient();
   const { data } = await admin
     .from('users')
-    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
     .order('name');
   const rawUsers = data ?? [];
   const [{ data: reporting }, { data: secondary }] = await Promise.all([
@@ -32,6 +32,7 @@ export default async function AdminUsersPage() {
     memberCode:    u.member_code as string | null,
     hourlyRateUsd: u.hourly_rate_usd == null ? null : Number(u.hourly_rate_usd),
     isActive:      Boolean(u.is_active),
+    apiAccessEnabled: Boolean(u.api_access_enabled ?? true),
     toolAccess:    Array.isArray(u.tool_access) ? (u.tool_access as string[]) : [],
     dateOfBirth:   (u.date_of_birth as string | null) ?? null,
     startDate:     (u.start_date as string | null) ?? null,

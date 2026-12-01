@@ -26,6 +26,7 @@ export type UserRow = {
   memberCode: string | null;
   hourlyRateUsd: number | null;
   isActive: boolean;
+  apiAccessEnabled: boolean;
   toolAccess: string[];
   dateOfBirth: string | null;
   startDate: string | null;
@@ -59,7 +60,8 @@ const ROLE_BADGE: Record<string, string> = {
 
 type EditState = {
   name: string; username: string; email: string; jobTitle: string;
-  role: string; isActive: boolean; team: string; memberCode: string; hourlyRateUsd: string;
+  role: string; isActive: boolean; apiAccessEnabled: boolean; revokeKeysOnDisable: boolean;
+  team: string; memberCode: string; hourlyRateUsd: string;
   dateOfBirth: string; startDate: string; endDate: string; driveUrl: string;
   approvedHoursPerWeek: string; schedulePhtStart: string; schedulePhtEnd: string;
   reportsToUserId: string; alsoReportsToUserIds: number[]; isHidden: boolean;
@@ -99,13 +101,14 @@ const EMPTY_FORM: NewUserForm = {
 };
 
 // ── Column sorting ───────────────────────────────────────────────────────────
-type SortKey = 'name' | 'role' | 'team' | 'dateOfBirth' | 'startDate' | 'endDate' | 'memberCode' | 'hourlyRateUsd' | 'isActive' | 'approvedHoursPerWeek';
+type SortKey = 'name' | 'role' | 'team' | 'dateOfBirth' | 'startDate' | 'endDate' | 'memberCode' | 'hourlyRateUsd' | 'isActive' | 'apiAccessEnabled' | 'approvedHoursPerWeek';
 type SortDir = 'asc' | 'desc';
 
 function compareUsers(a: UserRow, b: UserRow, key: SortKey): number {
   if (key === 'hourlyRateUsd') return (a.hourlyRateUsd ?? -1) - (b.hourlyRateUsd ?? -1);
   if (key === 'approvedHoursPerWeek') return a.approvedHoursPerWeek - b.approvedHoursPerWeek;
   if (key === 'isActive') return (a.isActive ? 1 : 0) - (b.isActive ? 1 : 0);
+  if (key === 'apiAccessEnabled') return (a.apiAccessEnabled ? 1 : 0) - (b.apiAccessEnabled ? 1 : 0);
   const av = (a[key] ?? '') as string;
   const bv = (b[key] ?? '') as string;
   // Empty values sort last in ascending order.
@@ -118,7 +121,7 @@ function compareUsers(a: UserRow, b: UserRow, key: SortKey): number {
 // Optional columns the admin can toggle. Name + Actions are always shown. The
 // chosen set persists per-browser (matches the existing taskPanelWidth pattern).
 type ColKey = 'role' | 'team' | 'approvedHoursPerWeek' | 'schedulePht' | 'schedulePst'
-  | 'isActive' | 'dateOfBirth' | 'startDate' | 'endDate' | 'driveUrl' | 'memberCode' | 'hourlyRateUsd';
+  | 'isActive' | 'apiAccessEnabled' | 'dateOfBirth' | 'startDate' | 'endDate' | 'driveUrl' | 'memberCode' | 'hourlyRateUsd';
 const COLUMNS: { key: ColKey; label: string }[] = [
   { key: 'role',                 label: 'Role' },
   { key: 'team',                 label: 'Department' },
@@ -126,6 +129,7 @@ const COLUMNS: { key: ColKey; label: string }[] = [
   { key: 'schedulePht',          label: 'Schedule PHT' },
   { key: 'schedulePst',          label: 'Schedule PST' },
   { key: 'isActive',             label: 'Active' },
+  { key: 'apiAccessEnabled',     label: 'AI API' },
   { key: 'dateOfBirth',          label: 'Birth Date' },
   { key: 'startDate',            label: 'Start Date' },
   { key: 'endDate',              label: 'End Date' },
@@ -235,8 +239,90 @@ function validateEditForm(f: EditState): string | null {
   return null;
 }
 
-export function UserManagementTable({ initialUsers, currentUserId }: { initialUsers: UserRow[]; currentUserId?: number }) {
+function normalizeRealtimeUserPatch(raw: Record<string, unknown>): Partial<UserRow> {
+  const patch: Partial<UserRow> = {};
+  if ('id' in raw && typeof raw.id === 'number') patch.id = raw.id;
+  if ('username' in raw && typeof raw.username === 'string') patch.username = raw.username;
+  if ('name' in raw && typeof raw.name === 'string') patch.name = raw.name;
+  if ('email' in raw && typeof raw.email === 'string') patch.email = raw.email;
+  if ('role' in raw && typeof raw.role === 'string') patch.role = raw.role;
+  if ('team' in raw) patch.team = (raw.team as string | null) ?? null;
+  if ('job_title' in raw) patch.jobTitle = (raw.job_title as string | null) ?? null;
+  if ('member_code' in raw) patch.memberCode = (raw.member_code as string | null) ?? null;
+  if ('hourly_rate_usd' in raw) {
+    patch.hourlyRateUsd = raw.hourly_rate_usd == null ? null : Number(raw.hourly_rate_usd);
+  }
+  if ('is_active' in raw) patch.isActive = Boolean(raw.is_active);
+  if ('api_access_enabled' in raw) patch.apiAccessEnabled = Boolean(raw.api_access_enabled ?? true);
+  if ('apiAccessEnabled' in raw && typeof raw.apiAccessEnabled === 'boolean') {
+    patch.apiAccessEnabled = raw.apiAccessEnabled;
+  }
+  if ('tool_access' in raw && Array.isArray(raw.tool_access)) {
+    patch.toolAccess = raw.tool_access.filter((v): v is string => typeof v === 'string');
+  }
+  if ('date_of_birth' in raw) patch.dateOfBirth = (raw.date_of_birth as string | null) ?? null;
+  if ('start_date' in raw) patch.startDate = (raw.start_date as string | null) ?? null;
+  if ('end_date' in raw) patch.endDate = (raw.end_date as string | null) ?? null;
+  if ('drive_url' in raw) patch.driveUrl = (raw.drive_url as string | null) ?? null;
+  if ('approved_hours_per_week' in raw) {
+    patch.approvedHoursPerWeek = raw.approved_hours_per_week == null ? 15 : Number(raw.approved_hours_per_week);
+  }
+  if ('schedule_pht_start' in raw) patch.schedulePhtStart = (raw.schedule_pht_start as string | null) ?? null;
+  if ('schedule_pht_end' in raw) patch.schedulePhtEnd = (raw.schedule_pht_end as string | null) ?? null;
+  if ('setup_email_sent_at' in raw) patch.setupEmailSentAt = (raw.setup_email_sent_at as string | null) ?? null;
+  return patch;
+}
+
+function normalizeRealtimeUserInsert(raw: Record<string, unknown>): UserRow {
+  const patch = normalizeRealtimeUserPatch(raw);
+  return {
+    id: patch.id ?? Number(raw.id),
+    username: patch.username ?? '',
+    name: patch.name ?? '',
+    email: patch.email ?? '',
+    role: patch.role ?? 'ic',
+    team: patch.team ?? null,
+    jobTitle: patch.jobTitle ?? null,
+    memberCode: patch.memberCode ?? null,
+    hourlyRateUsd: patch.hourlyRateUsd ?? null,
+    isActive: patch.isActive ?? true,
+    apiAccessEnabled: patch.apiAccessEnabled ?? true,
+    toolAccess: patch.toolAccess ?? [],
+    dateOfBirth: patch.dateOfBirth ?? null,
+    startDate: patch.startDate ?? null,
+    endDate: patch.endDate ?? null,
+    driveUrl: patch.driveUrl ?? null,
+    approvedHoursPerWeek: patch.approvedHoursPerWeek ?? 15,
+    schedulePhtStart: patch.schedulePhtStart ?? null,
+    schedulePhtEnd: patch.schedulePhtEnd ?? null,
+    setupEmailSentAt: patch.setupEmailSentAt ?? null,
+    reportsToUserId: null,
+    alsoReportsToUserIds: [],
+    photoUrl: null,
+    isHidden: false,
+  };
+}
+
+export function UserManagementTable({
+  initialUsers,
+  currentUserId,
+  onUsersChange,
+}: {
+  initialUsers: UserRow[];
+  currentUserId?: number;
+  onUsersChange?: (nextUsers: UserRow[]) => void;
+}) {
   const [userList, setUserList] = useState<UserRow[]>(initialUsers);
+  const onUsersChangeRef = useRef(onUsersChange);
+  useEffect(() => { onUsersChangeRef.current = onUsersChange; }, [onUsersChange]);
+  const isFirstUsersRender = useRef(true);
+  useEffect(() => {
+    if (isFirstUsersRender.current) {
+      isFirstUsersRender.current = false;
+      return;
+    }
+    onUsersChangeRef.current?.(userList);
+  }, [userList]);
   const [liveAlert, setLiveAlert] = useState<string | null>(null);
   const alertTimer = useRef<ReturnType<typeof setTimeout>>(null);
 
@@ -315,7 +401,7 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
         { event: '*', schema: 'public', table: 'users' },
         (payload) => {
           if (payload.eventType === 'INSERT') {
-            const newUser = payload.new as UserRow;
+            const newUser = normalizeRealtimeUserInsert((payload.new ?? {}) as Record<string, unknown>);
             setUserList(prev => {
               if (prev.some(u => u.id === newUser.id)) return prev;
               return [...prev, newUser].sort((a, b) => a.name.localeCompare(b.name));
@@ -324,8 +410,12 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
             if (alertTimer.current) clearTimeout(alertTimer.current);
             alertTimer.current = setTimeout(() => setLiveAlert(null), 6000);
           } else if (payload.eventType === 'UPDATE') {
-            const updated = payload.new as UserRow;
-            setUserList(prev => prev.map(u => u.id === updated.id ? { ...u, ...updated } : u));
+            const raw = (payload.new ?? {}) as Record<string, unknown>;
+            const updatedPatch = normalizeRealtimeUserPatch(raw);
+            const targetId = updatedPatch.id;
+            if (targetId != null) {
+              setUserList(prev => prev.map(u => u.id === targetId ? { ...u, ...updatedPatch } : u));
+            }
           }
         }
       )
@@ -338,7 +428,7 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
   }, []);
 
   // Edit existing user — the editor lives inside the profile dialog (profileUser).
-  const [editForm, setEditForm]     = useState<EditState>({ name: '', username: '', email: '', jobTitle: '', role: '', isActive: true, team: '', memberCode: '', hourlyRateUsd: '', dateOfBirth: '', startDate: '', endDate: '', driveUrl: '', approvedHoursPerWeek: '15', schedulePhtStart: '', schedulePhtEnd: '', reportsToUserId: '', alsoReportsToUserIds: [], isHidden: false });
+  const [editForm, setEditForm]     = useState<EditState>({ name: '', username: '', email: '', jobTitle: '', role: '', isActive: true, apiAccessEnabled: true, revokeKeysOnDisable: false, team: '', memberCode: '', hourlyRateUsd: '', dateOfBirth: '', startDate: '', endDate: '', driveUrl: '', approvedHoursPerWeek: '15', schedulePhtStart: '', schedulePhtEnd: '', reportsToUserId: '', alsoReportsToUserIds: [], isHidden: false });
   // Photo picked in Add / Edit — only uploaded when the dialog is saved.
   const [pendingPhoto, setPendingPhoto] = useState<File | null>(null);
   const pendingPhotoPreview = useMemo(() => (pendingPhoto ? URL.createObjectURL(pendingPhoto) : null), [pendingPhoto]);
@@ -389,6 +479,8 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
       jobTitle: user.jobTitle ?? '',
       role: user.role,
       isActive: user.isActive,
+      apiAccessEnabled: Boolean(user.apiAccessEnabled ?? true),
+      revokeKeysOnDisable: false,
       team: user.team ?? '',
       memberCode: user.memberCode ?? '',
       hourlyRateUsd: user.hourlyRateUsd != null ? String(user.hourlyRateUsd) : '',
@@ -441,6 +533,11 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
       });
       const data = (await res.json()) as { user?: UserRow; error?: string };
       if (!res.ok) { setError(data.error ?? 'Failed to save'); return; }
+
+      const afterStep1: UserRow = { ...profileUser, ...data.user };
+      setUserList(prev => prev.map(u => u.id === userId ? afterStep1 : u));
+      setProfileUser(afterStep1);
+
       const res2 = await fetch(`/api/admin/users/${userId}/reporting`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -451,9 +548,41 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
         }),
       });
       const reporting = (await res2.json()) as { reportsToUserId?: number | null; alsoReportsToUserIds?: number[]; isHidden?: boolean; error?: string };
-      setUserList(prev => prev.map(u => u.id === userId ? { ...u, ...data.user, ...(res2.ok ? reporting : {}) } : u));
-      if (!res2.ok) { setError(reporting.error ?? 'Saved, but reporting lines failed to save'); return; }
-      if (pendingPhoto && !(await uploadPhoto(userId, pendingPhoto))) return;
+      if (!res2.ok) {
+        setError(reporting.error ?? 'Saved, but reporting lines failed to save');
+        return;
+      }
+
+      const afterStep2: UserRow = { ...afterStep1, ...reporting };
+      setUserList(prev => prev.map(u => u.id === userId ? afterStep2 : u));
+      setProfileUser(afterStep2);
+
+      if (editForm.apiAccessEnabled !== afterStep2.apiAccessEnabled) {
+        const res3 = await fetch(`/api/admin/users/${userId}/api-access`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: editForm.apiAccessEnabled,
+            revokeExistingKeys: !editForm.apiAccessEnabled && editForm.revokeKeysOnDisable,
+          }),
+        });
+        const accessData = (await res3.json().catch(() => ({}))) as { apiAccessEnabled?: boolean; error?: string };
+        if (!res3.ok) {
+          setError(accessData.error ?? 'Saved profile, but failed to update AI API access');
+          return;
+        }
+        const afterStep3: UserRow = {
+          ...afterStep2,
+          apiAccessEnabled: Boolean(accessData.apiAccessEnabled ?? editForm.apiAccessEnabled),
+        };
+        setUserList(prev => prev.map(u => u.id === userId ? afterStep3 : u));
+        setProfileUser(afterStep3);
+      }
+
+      if (pendingPhoto) {
+        if (!(await uploadPhoto(userId, pendingPhoto))) return;
+        setPendingPhoto(null);
+      }
       setProfileUser(null);
     } catch {
       setError('Request failed');
@@ -471,6 +600,7 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
       const data = (await res.json()) as { photoUrl?: string; error?: string };
       if (!res.ok || !data.photoUrl) { setError(data.error ?? 'Photo upload failed'); return false; }
       setUserList(prev => prev.map(u => u.id === userId ? { ...u, photoUrl: data.photoUrl! } : u));
+      setProfileUser(p => (p && p.id === userId ? { ...p, photoUrl: data.photoUrl! } : p));
       return true;
     } catch {
       setError('Photo upload failed');
@@ -733,6 +863,7 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
                 {show('schedulePht') && <th className="text-left px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-36">Schedule PHT</th>}
                 {show('schedulePst') && <th className="text-left px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-40">Schedule PST</th>}
                 {show('isActive') && <SortableTh label="Active" k="isActive" sort={sort} onSort={toggleSort} width="w-20" align="center" />}
+                {show('apiAccessEnabled') && <SortableTh label="AI API" k="apiAccessEnabled" sort={sort} onSort={toggleSort} width="w-24" align="center" />}
                 {show('dateOfBirth') && <SortableTh label="Birth Date" k="dateOfBirth" sort={sort} onSort={toggleSort} width="w-32" />}
                 {show('startDate') && <SortableTh label="Start Date" k="startDate" sort={sort} onSort={toggleSort} width="w-32" />}
                 {show('endDate') && <SortableTh label="End Date" k="endDate" sort={sort} onSort={toggleSort} width="w-32" />}
@@ -821,6 +952,20 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
                           className={`inline-block w-2.5 h-2.5 rounded-full ${user.isActive ? 'bg-green-500' : 'bg-(--rs-neutral-grey-300)'}`}
                           title={user.isActive ? 'Active' : 'Inactive'}
                         />
+                      </td>
+                    )}
+
+                    {show('apiAccessEnabled') && (
+                      <td className="px-4 py-3 text-center">
+                        <span
+                          className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                            user.apiAccessEnabled
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                              : 'border-red-200 bg-red-50 text-red-700'
+                          }`}
+                        >
+                          {user.apiAccessEnabled ? 'Allowed' : 'Blocked'}
+                        </span>
                       </td>
                     )}
 
@@ -1262,6 +1407,28 @@ export function UserManagementTable({ initialUsers, currentUserId }: { initialUs
                             className="w-4 h-4 rounded accent-(--rs-primary-500)" />
                           {editForm.isActive ? 'Active' : 'Inactive'}
                         </label>
+                      </Field>
+                      <Field label="AI API Access">
+                        <div className="space-y-1.5">
+                          <label className="flex items-center gap-2.5 text-sm text-(--rs-neutral-grey-700) cursor-pointer h-[42px]">
+                            <input type="checkbox" checked={editForm.apiAccessEnabled}
+                              onChange={e => setEditForm(f => ({
+                                ...f,
+                                apiAccessEnabled: e.target.checked,
+                                revokeKeysOnDisable: e.target.checked ? false : f.revokeKeysOnDisable,
+                              }))}
+                              className="w-4 h-4 rounded accent-(--rs-primary-500)" />
+                            {editForm.apiAccessEnabled ? 'Allowed' : 'Blocked'}
+                          </label>
+                          {!editForm.apiAccessEnabled && profileUser.apiAccessEnabled && (
+                            <label className="flex items-center gap-2 text-xs text-red-700 cursor-pointer">
+                              <input type="checkbox" checked={editForm.revokeKeysOnDisable}
+                                onChange={e => setEditForm(f => ({ ...f, revokeKeysOnDisable: e.target.checked }))}
+                                className="w-3.5 h-3.5 rounded accent-red-600" />
+                              Also revoke existing active keys
+                            </label>
+                          )}
+                        </div>
                       </Field>
                       <Field label="Schedule start (PHT)">
                         <input type="time" aria-label="Schedule start (PHT)" value={editForm.schedulePhtStart}

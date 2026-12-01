@@ -8,11 +8,15 @@ export type AuditAction =
   | 'user.deactivated'
   | 'user.reactivated'
   | 'user.tool_access_changed'
+  | 'user.api_access_changed'
   | 'user.setup_email_sent'
   | 'user.identity_changed'
   | 'user.reporting_changed'
   | 'user.photo_changed'
-  | 'user.updated';
+  | 'user.updated'
+  | 'api_key.created'
+  | 'api_key.rotated'
+  | 'api_key.revoked';
 
 export type FieldChange = { from: unknown; to: unknown };
 export type FieldChanges = Record<string, FieldChange>;
@@ -64,11 +68,15 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   photo:                'Photo',
   toolsAdded:           'Tool access added',
   toolsRemoved:         'Tool access removed',
+  apiAccessEnabled:     'AI API access',
 };
 
 // Private fields: the log records that they changed, but their values are
 // stripped on the server before anything reaches the browser.
-const PRIVATE_FIELDS = new Set(['email', 'hourlyRateUsd', 'dateOfBirth', 'hourly_rate_usd', 'date_of_birth']);
+const PRIVATE_FIELDS = new Set([
+  'email', 'hourlyRateUsd', 'dateOfBirth', 'hourly_rate_usd', 'date_of_birth',
+  'keyHash', 'key_hash', 'plaintextToken', 'plaintext_token',
+]);
 
 export function isPrivateAuditField(field: string): boolean {
   return PRIVATE_FIELDS.has(field);
@@ -219,6 +227,11 @@ export function auditFieldChanges(action: string, details: Record<string, unknow
     case 'user.photo_changed':
       out.photo = { from: null, to: null };
       break;
+    case 'user.api_access_changed':
+      if (!out.apiAccessEnabled && (d.from !== undefined || d.to !== undefined)) {
+        out.apiAccessEnabled = { from: d.from, to: d.to };
+      }
+      break;
   }
   return out;
 }
@@ -236,6 +249,7 @@ function displayValue(field: string, v: unknown, nameOf: (id: number) => string 
   if (v === null || v === undefined || v === '') return null;
   if (field === 'role') return roleDisplayLabel(String(v));
   if (field === 'isActive') return Number(v) === 1 || v === true ? 'Active' : 'Inactive';
+  if (field === 'apiAccessEnabled') return v === true || Number(v) === 1 ? 'Enabled' : 'Disabled';
   if (field === 'orgChartHidden') return v === true || Number(v) === 1 ? 'Yes' : 'No';
   if (Array.isArray(v)) return v.map(String).join(', ');
   if (isRecord(v)) return JSON.stringify(v);
@@ -293,6 +307,28 @@ export function describeAudit(action: string, details: Record<string, unknown> |
       const fields = Object.keys(auditFieldChanges(action, details))
         .map((k) => lowerFirst(AUDIT_FIELD_LABELS[k] ?? k));
       return fields.length ? `Updated a user's ${fields.join(', ')}` : 'Updated a user account';
+    }
+    case 'user.api_access_changed': {
+      if (details?.enabled === false) {
+        const revoked = Number(details?.revokedKeyCount ?? 0);
+        return revoked > 0
+          ? `Disabled a user's AI API access (revoked ${revoked} key${revoked === 1 ? '' : 's'})`
+          : "Disabled a user's AI API access";
+      }
+      if (details?.enabled === true) return "Enabled a user's AI API access";
+      return "Changed a user's AI API access";
+    }
+    case 'api_key.created': {
+      const label = typeof details?.label === 'string' && details.label ? details.label : null;
+      return label ? `Created an AI API key (${label})` : 'Created an AI API key';
+    }
+    case 'api_key.rotated': {
+      const label = typeof details?.label === 'string' && details.label ? details.label : null;
+      return label ? `Rotated an AI API key (${label})` : 'Rotated an AI API key';
+    }
+    case 'api_key.revoked': {
+      const label = typeof details?.label === 'string' && details.label ? details.label : null;
+      return label ? `Revoked an AI API key (${label})` : 'Revoked an AI API key';
     }
     default:                  return `Admin action: ${action}`;
   }

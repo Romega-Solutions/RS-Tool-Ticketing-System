@@ -2,17 +2,17 @@ import { z } from 'zod';
 import type { ReadContext, Representation } from './auth';
 import { compact, decodeCursor, encodeCursor, fields, fingerprint, invalid, missing, project, safeUrl, text, unavailable, utcTimestamp } from './format';
 
-const positive = z.string().regex(/^[1-9]\d*$/).refine(v => Number.isSafeInteger(Number(v)) && Number(v) <= 2147483647).transform(Number);
+export const positive = z.string().regex(/^[1-9]\d*$/).refine(v => Number.isSafeInteger(Number(v)) && Number(v) <= 2147483647).transform(Number);
 const time = z.iso.datetime({ offset: true }).transform(v => new Date(v).toISOString());
-const common = { limit: positive.refine(v => v <= 100).optional(), cursor: z.string().min(1).max(1024).optional(), fields: z.string().optional() };
+export const common = { limit: positive.refine(v => v <= 100).optional(), cursor: z.string().min(1).max(1024).optional(), fields: z.string().optional() };
 const priorities = ['none','urgent','high','medium','low'] as const;
 const taskCols = ['id','project_id','sequence','name','state_id','state','pri','due','upd','trunc'] as const;
 const detailCols = [...taskCols, 'desc','assignees','assignees_trunc','links','links_trunc','counts'] as const;
-type Row = Record<string, unknown>;
-const nested = (v: unknown): Row => (Array.isArray(v) ? v[0] : v) as Row ?? {};
+export type Row = Record<string, unknown>;
+export const nested = (v: unknown): Row => (Array.isArray(v) ? v[0] : v) as Row ?? {};
 const scopeJoin = 'work_items!inner(project_id,archived,projects!inner(archived))';
 const itemSelect = 'id,project_id,sequence_id,name,priority,state_id,target_date,updated_at_ts,project_states(project_id,name),projects!inner(archived)';
-function parse<T extends z.ZodType>(req: Request, schema: T): z.infer<T> {
+export function parse<T extends z.ZodType>(req: Request, schema: T): z.infer<T> {
   const entries = [...new URL(req.url).searchParams];
   if (new Set(entries.map(([k]) => k)).size !== entries.length) throw invalid();
   const result = schema.safeParse(Object.fromEntries(entries));
@@ -20,42 +20,53 @@ function parse<T extends z.ZodType>(req: Request, schema: T): z.infer<T> {
   return result.data;
 }
 function id(value: string) { const result = positive.safeParse(value); if (!result.success) throw invalid(); return result.data; }
-function clean(value: unknown, cap = 1500) { return text(value, cap).value; }
+export function clean(value: unknown, cap = 1500) { return text(value, cap).value; }
+function projectScope(c: ReadContext): 'all' | number[] {
+  return c.visibility ? c.visibility.visibleProjectIds : c.key.project_ids;
+}
 function mappedTask(row: Row): Row {
   const name = text(row.name), joinedState = nested(row.project_states);
   const state = text(Number(joinedState.project_id) === Number(row.project_id) ? joinedState.name : '');
   return { id: row.id, project_id: row.project_id, sequence: row.sequence_id, name: name.value,
     state_id: row.state_id, state: state.value, pri: priorities.includes(row.priority as typeof priorities[number]) ? row.priority : null, due: typeof row.target_date === 'string' && z.iso.date().safeParse(row.target_date).success ? row.target_date : null, upd: utcTimestamp(row.updated_at_ts), trunc: name.trunc || state.trunc };
 }
-function result(data: unknown, untrusted: string[]): Representation { return { data, untrusted }; }
-function checked<T>(r: { data: T; error: unknown }): T { if (r.error) throw unavailable(); return r.data; }
-function checkedRows(r: { data: unknown; error: unknown }): Row[] {
+export function result(data: unknown, untrusted: string[]): Representation { return { data, untrusted }; }
+export function checked<T>(r: { data: T; error: unknown }): T { if (r.error) throw unavailable(); return r.data; }
+export function checkedRows(r: { data: unknown; error: unknown }): Row[] {
   const data = checked(r);
   if (data === null) return [];
   if (!Array.isArray(data) || data.some(v => !v || typeof v !== 'object' || Array.isArray(v))) throw unavailable();
   return data as Row[];
 }
 async function activeProject(c: ReadContext, projectId: number) {
-  const row = checked(await c.db.from('projects').select('id').eq('id', projectId).in('id', c.key.project_ids).eq('archived', 0).maybeSingle());
+  const scope = projectScope(c);
+  let query = c.db.from('projects').select('id').eq('id', projectId);
+  if (scope !== 'all') query = query.in('id', scope);
+  const row = checked(await query.eq('archived', 0).maybeSingle());
   if (!row) throw missing();
 }
 async function activeTask(c: ReadContext, taskId: number) {
-  const row = checked(await c.db.from('work_items').select('id,project_id,projects!inner(archived)').eq('id', taskId).in('project_id', c.key.project_ids).eq('archived', 0).eq('projects.archived', 0).maybeSingle());
+  const scope = projectScope(c);
+  let query = c.db.from('work_items').select('id,project_id,projects!inner(archived)').eq('id', taskId);
+  if (scope !== 'all') query = query.in('project_id', scope);
+  const row = checked(await query.eq('archived', 0).eq('projects.archived', 0).maybeSingle());
   if (!row) throw missing();
   return row;
 }
 function child(c: ReadContext, table: string, select: string, taskId: number, count?: 'exact', head = false) {
-  return c.db.from(table).select([select, scopeJoin].join(','), count ? { count, head } : undefined)
-    .eq('work_item_id', taskId).in('work_items.project_id', c.key.project_ids)
-    .eq('work_items.archived', 0).eq('work_items.projects.archived', 0);
+  const scope = projectScope(c);
+  let query = c.db.from(table).select([select, scopeJoin].join(','), count ? { count, head } : undefined)
+    .eq('work_item_id', taskId);
+  if (scope !== 'all') query = query.in('work_items.project_id', scope);
+  return query.eq('work_items.archived', 0).eq('work_items.projects.archived', 0);
 }
-function pageInfo(resource: string, query: Record<string, unknown>, selected: string[], order: 'id' | 'sequence' | 'time', context: unknown) {
+export function pageInfo(resource: string, query: Record<string, unknown>, selected: string[], order: 'id' | 'sequence' | 'time', context: unknown) {
   const { cursor: raw, ...filter } = query;
   const signature = fingerprint({ filter, selected, context });
   const after = decodeCursor(raw as string | undefined, resource, signature, order);
   return { signature, after, limit: Number(query.limit ?? 25) };
 }
-function page(rows: Row[], cols: string[], info: ReturnType<typeof pageInfo>, resource: string, tuple: (r: Row) => (number | string)[], map: (r: Row) => Row, untrusted: string[]) {
+export function page(rows: Row[], cols: string[], info: ReturnType<typeof pageInfo>, resource: string, tuple: (r: Row) => (number | string)[], map: (r: Row) => Row, untrusted: string[]) {
   const visible = rows.slice(0, info.limit);
   const next = rows.length > info.limit ? encodeCursor(resource, info.signature, tuple(visible.at(-1)!)) : null;
   return result(compact(visible.map(map), cols, next), cols.filter(c => untrusted.includes(c)));
@@ -63,14 +74,36 @@ function page(rows: Row[], cols: string[], info: ReturnType<typeof pageInfo>, re
 
 export async function me(c: ReadContext) {
   parse(c.req, z.object({}).strict());
-  return result({ label: clean(c.key.label), scopes: c.key.scopes, project_ids: c.key.project_ids,
-    limits: { read_per_min: c.key.rate_read_per_min }, expires_at: c.key.expires_at }, ['label']);
+  const base = {
+    label: clean(c.key.label), scopes: c.key.scopes, project_ids: c.key.project_ids,
+    limits: { read_per_min: c.key.rate_read_per_min }, expires_at: c.key.expires_at,
+  };
+  if (!c.visibility) return result(base, ['label']);
+  const v = c.visibility;
+  return result({
+    ...base,
+    account: {
+      id: v.userId,
+      name: clean(v.name),
+      username: clean(v.username),
+      role: v.role,
+      role_display: clean(v.roleDisplay),
+      team: v.team != null ? clean(v.team) : null,
+      job_title: v.jobTitle != null ? clean(v.jobTitle) : null,
+      visible_tools: v.visibleTools,
+      has_time_approvals: v.canSeeTimeApprovals,
+      is_admin: v.isAdmin,
+    },
+  }, ['label', 'account']);
 }
 export async function projects(c: ReadContext) {
   const q = parse(c.req, z.object(common).strict());
   const cols = fields(q.fields, ['id','identifier','name','trunc']);
-  const info = pageInfo('projects', q, cols, 'id', null);
-  let query = c.db.from('projects').select('id,identifier,name').in('id', c.key.project_ids).eq('archived', 0).order('id').limit(info.limit + 1);
+  const scope = projectScope(c);
+  const info = pageInfo('projects', q, cols, 'id', c.visibility ? scope : null);
+  let query = c.db.from('projects').select('id,identifier,name');
+  if (scope !== 'all') query = query.in('id', scope);
+  query = query.eq('archived', 0).order('id').limit(info.limit + 1);
   if (info.after) query = query.gt('id', info.after[0]);
   const rows = checkedRows(await query);
   return page(rows, cols, info, 'projects', r => [Number(r.id)], r => {
@@ -82,9 +115,12 @@ export async function states(c: ReadContext) {
   const projectId = id(c.params.id);
   const q = parse(c.req, z.object(common).strict());
   await activeProject(c, projectId);
+  const scope = projectScope(c);
   const cols = fields(q.fields, ['id','name','group','order','trunc']);
   const info = pageInfo('states', q, cols, 'sequence', projectId);
-  let query = c.db.from('project_states').select('id,name,group,sequence,projects!inner(archived)').eq('project_id', projectId).in('project_id', c.key.project_ids).eq('projects.archived', 0).order('sequence').order('id').limit(info.limit + 1);
+  let query = c.db.from('project_states').select('id,name,group,sequence,projects!inner(archived)').eq('project_id', projectId);
+  if (scope !== 'all') query = query.in('project_id', scope);
+  query = query.eq('projects.archived', 0).order('sequence').order('id').limit(info.limit + 1);
   if (info.after) query = query.or(`sequence.gt.${info.after[0]},and(sequence.eq.${info.after[0]},id.gt.${info.after[1]})`);
   return page(checkedRows(await query), cols, info, 'states', r => [Number(r.sequence), Number(r.id)], r => {
     const name = text(r.name);
@@ -96,13 +132,18 @@ export function literalSearch(value: string) { return value.replace(/[.*+?^${}()
 export async function tasks(c: ReadContext) {
   const q = parse(c.req, z.object({ ...common, project: positive, state: positive.optional(), priority: z.enum(priorities).optional(), due_before: z.iso.date().optional(), q: z.string().max(200).refine(v => !v.includes('\u0000')).optional(), since: time.optional() }).strict());
   await activeProject(c, q.project);
+  const scope = projectScope(c);
   const cols = fields(q.fields, taskCols);
   const info = pageInfo('tasks', q, cols, 'time', null);
   if (q.state) {
-    const state = checked(await c.db.from('project_states').select('id').eq('id', q.state).eq('project_id', q.project).in('project_id', c.key.project_ids).maybeSingle());
+    let stateQuery = c.db.from('project_states').select('id').eq('id', q.state).eq('project_id', q.project);
+    if (scope !== 'all') stateQuery = stateQuery.in('project_id', scope);
+    const state = checked(await stateQuery.maybeSingle());
     if (!state) throw invalid();
   }
-  let query = c.db.from('bot_api_work_items').select(itemSelect).eq('project_id', q.project).in('project_id', c.key.project_ids).eq('archived', 0).eq('projects.archived', 0);
+  let query = c.db.from('bot_api_work_items').select(itemSelect).eq('project_id', q.project);
+  if (scope !== 'all') query = query.in('project_id', scope);
+  query = query.eq('archived', 0).eq('projects.archived', 0);
   if (q.state) query = query.eq('state_id', q.state);
   if (q.priority) query = query.eq('priority', q.priority);
   if (q.due_before) query = query.lt('target_date', q.due_before);
@@ -117,7 +158,10 @@ export async function task(c: ReadContext) {
   const q = parse(c.req, z.object({ fields: z.string().optional(), full: z.literal('1').optional() }).strict());
   const cols = fields(q.fields, detailCols);
   await activeTask(c, taskId);
-  const row = checked(await c.db.from('bot_api_work_items').select(`${itemSelect},description`).eq('id', taskId).in('project_id', c.key.project_ids).eq('archived', 0).eq('projects.archived', 0).maybeSingle()) as Row | null;
+  const scope = projectScope(c);
+  let itemQuery = c.db.from('bot_api_work_items').select(`${itemSelect},description`).eq('id', taskId);
+  if (scope !== 'all') itemQuery = itemQuery.in('project_id', scope);
+  const row = checked(await itemQuery.eq('archived', 0).eq('projects.archived', 0).maybeSingle()) as Row | null;
   if (!row) throw missing();
   const [linksResult, assigneesResult, commentsResult, activityResult] = await Promise.all([
     child(c, 'work_item_links', 'id,title,url', taskId, 'exact').order('id').limit(101),

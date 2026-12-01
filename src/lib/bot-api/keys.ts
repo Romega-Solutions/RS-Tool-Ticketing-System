@@ -4,8 +4,9 @@ export interface ApiKey {
   id: number; label: string; key_prefix: string; key_hash: string;
   scopes: string[]; project_ids: number[]; rate_read_per_min: number;
   expires_at: string; revoked_at: string | null; last_used_at: string | null;
+  user_id?: number | null;
 }
-export const KEY_COLUMNS = 'id,label,key_prefix,key_hash,scopes,project_ids,rate_read_per_min,expires_at,revoked_at,last_used_at';
+export const KEY_COLUMNS = 'id,label,key_prefix,key_hash,scopes,project_ids,rate_read_per_min,expires_at,revoked_at,last_used_at,user_id';
 export function parseKey(token: string): { prefix: string } | null {
   const match = /^rsb_live_([A-Za-z0-9_-]{8})_([A-Za-z0-9_-]{43})$/.exec(token);
   if (!match || Buffer.from(match[2], 'base64url').toString('base64url') !== match[2]) return null;
