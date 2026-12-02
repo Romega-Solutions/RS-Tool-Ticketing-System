@@ -5,11 +5,21 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { hash } from 'bcryptjs';
 import { normalizeRole } from '@/lib/rbac';
 import { mergeNotificationPrefs } from '@/lib/notifications';
-import { route, requireSession, parseBody, badRequest, notFound } from '@/lib/api';
+import { route, requireSession, parseBody, HttpError, badRequest, forbidden, notFound } from '@/lib/api';
+import { enforceRateLimit, keyByUser } from '@/lib/rate-limit';
 import { USERS_LIST_TAG } from '@/lib/cache-tags';
 import { userPhotoUrl } from '@/lib/storage';
 
 export const runtime = 'nodejs';
+
+function noStoreRoute<Args extends unknown[]>(handler: (...args: Args) => Promise<Response>) {
+  const wrapped = route(handler);
+  return async (...args: Args): Promise<Response> => {
+    const res = await wrapped(...args);
+    res.headers.set('Cache-Control', 'private, no-store');
+    return res;
+  };
+}
 
 // Per-user email notification toggles. All optional + boolean; merged over the
 // all-on defaults before persisting so a partial payload never wipes a key.
@@ -33,16 +43,24 @@ const profileUpdateSchema = z.object({
   notificationPrefs: notificationPrefsSchema.optional(),
 });
 
-export const GET = route(async () => {
+export const GET = noStoreRoute(async () => {
   const session = await requireSession();
 
   const admin = createAdminClient();
-  const [{ data: user }, { data: teamRows }, { data: jobTitleRows }] = await Promise.all([
+  const [
+    { data: user, error: userErr },
+    { data: teamRows, error: teamErr },
+    { data: jobTitleRows, error: jobErr },
+  ] = await Promise.all([
     admin.from('users').select('*').eq('id', session.id).maybeSingle(),
     admin.from('users').select('team').not('team', 'is', null).eq('is_active', 1),
     admin.from('users').select('job_title').not('job_title', 'is', null).eq('is_active', 1),
   ]);
 
+  if (userErr || teamErr || jobErr) {
+    console.error('[profile/me] load failed:', userErr ?? teamErr ?? jobErr);
+    throw new HttpError(500, 'Failed to load profile');
+  }
   if (!user) throw notFound('User not found');
 
   // Reporting line + photo (portal-owned). No reports_to = the founder by default.
@@ -70,6 +88,7 @@ export const GET = route(async () => {
   )].sort();
 
   return NextResponse.json({
+    isImpersonating: session.impersonatedBy != null,
     user: {
       id: user.id,
       username: user.username,
@@ -80,6 +99,7 @@ export const GET = route(async () => {
       jobTitle: user.job_title,
       hourlyRateUsd: user.hourly_rate_usd == null ? null : Number(user.hourly_rate_usd),
       isActive: Boolean(user.is_active),
+      apiAccessEnabled: Boolean(user.api_access_enabled ?? true),
       reminderEnabled: Boolean(user.reminder_enabled ?? 1),
       reminderIntervalMinutes: user.reminder_interval_minutes ?? 120,
       notificationPrefs: mergeNotificationPrefs(user.notification_prefs),
@@ -95,8 +115,12 @@ export const GET = route(async () => {
   });
 });
 
-export const PUT = route(async (req: Request) => {
+export const PUT = noStoreRoute(async (req: Request) => {
   const session = await requireSession();
+  if (session.impersonatedBy != null) {
+    throw forbidden('Profile settings cannot be modified while viewing as another user');
+  }
+  await enforceRateLimit({ key: keyByUser('profile-me-write', session.id), limit: 20, windowSeconds: 60 });
   const body = await parseBody(req, profileUpdateSchema);
 
   const password = String(body.password || '');
@@ -113,13 +137,19 @@ export const PUT = route(async (req: Request) => {
     payload.reminder_interval_minutes = Number(body.reminderIntervalMinutes);
   }
 
+  const admin = createAdminClient();
+
   // Merge the (partial) toggle payload over current prefs so we never clobber a
   // key the client didn't send. jsonb column → store the resolved object.
   if (body.notificationPrefs !== undefined) {
-    const db = createAdminClient();
-    const { data: current } = await db
+    const { data: current, error: currentErr } = await admin
       .from('users').select('notification_prefs').eq('id', session.id).maybeSingle();
-    const merged = { ...mergeNotificationPrefs(current?.notification_prefs), ...body.notificationPrefs };
+    if (currentErr) {
+      console.error('[profile/me] notification prefs lookup failed:', currentErr);
+      throw new HttpError(500, 'Failed to load notification preferences');
+    }
+    if (!current) throw notFound('User not found');
+    const merged = { ...mergeNotificationPrefs(current.notification_prefs), ...body.notificationPrefs };
     (payload as Record<string, unknown>).notification_prefs = merged;
   }
 
@@ -130,15 +160,23 @@ export const PUT = route(async (req: Request) => {
     payload.password_hash = await hash(password, 10);
   }
 
-  const admin = createAdminClient();
-  await admin.from('users').update(payload).eq('id', session.id);
+  const { error: updateErr } = await admin.from('users').update(payload).eq('id', session.id);
+  if (updateErr) {
+    console.error('[profile/me] update failed:', updateErr);
+    throw new HttpError(500, 'Failed to update profile');
+  }
   revalidateTag(USERS_LIST_TAG, { expire: 0 });
 
-  const { data: updated } = await admin.from('users').select('*').eq('id', session.id).maybeSingle();
+  const { data: updated, error: updatedErr } = await admin.from('users').select('*').eq('id', session.id).maybeSingle();
+  if (updatedErr) {
+    console.error('[profile/me] post-update read failed:', updatedErr);
+    throw new HttpError(500, 'Failed to load updated profile');
+  }
   if (!updated) throw notFound('User not found');
 
   return NextResponse.json({
     success: true,
+    isImpersonating: session.impersonatedBy != null,
     user: {
       id: updated.id,
       username: updated.username,
@@ -149,6 +187,7 @@ export const PUT = route(async (req: Request) => {
       jobTitle: updated.job_title,
       hourlyRateUsd: updated.hourly_rate_usd == null ? null : Number(updated.hourly_rate_usd),
       isActive: Boolean(updated.is_active),
+      apiAccessEnabled: Boolean(updated.api_access_enabled ?? true),
       reminderEnabled: Boolean(updated.reminder_enabled ?? 1),
       reminderIntervalMinutes: updated.reminder_interval_minutes ?? 120,
       notificationPrefs: mergeNotificationPrefs(updated.notification_prefs),

@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { Loader2, Save } from 'lucide-react';
+import { ProfileApiKeys } from '@/components/profile-api-keys';
+import { normalizeRole } from '@/lib/rbac';
 
 type NotificationPrefs = {
   email:        boolean;
@@ -35,6 +37,7 @@ type ProfileUser = {
   jobTitle: string | null;
   hourlyRateUsd?: number | null;
   isActive: boolean;
+  apiAccessEnabled?: boolean;
   reminderEnabled: boolean;
   reminderIntervalMinutes: number;
   notificationPrefs?: NotificationPrefs;
@@ -99,6 +102,7 @@ export default function ProfilePage() {
   const [error, setError]       = useState('');
   const [success, setSuccess]   = useState('');
   const [user, setUser]         = useState<ProfileUser | null>(null);
+  const [isImpersonating, setIsImpersonating] = useState(false);
   const [reporting, setReporting] = useState<Reporting | null>(null);
   const [fx, setFx] = useState<FxRate | null>(null);
   // Identity is read-only (admin-owned); only password + reminder settings
@@ -113,9 +117,10 @@ export default function ProfilePage() {
       setLoading(true);
       try {
         const res  = await fetch('/api/profile/me', { cache: 'no-store' });
-        const data = await res.json() as { user?: ProfileUser; reporting?: Reporting; error?: string };
+        const data = await res.json() as { user?: ProfileUser; reporting?: Reporting; isImpersonating?: boolean; error?: string };
         if (!res.ok || !data.user) { setError(data.error || 'Failed to load profile'); return; }
         setUser(data.user);
+        setIsImpersonating(Boolean(data.isImpersonating));
         setReporting(data.reporting ?? null);
         setForm({
           password: '',
@@ -152,6 +157,7 @@ export default function ProfilePage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isImpersonating) return;
     setSaving(true); setError(''); setSuccess('');
     try {
       // Identity is admin-owned and not sent — only preferences + password.
@@ -182,8 +188,11 @@ export default function ProfilePage() {
     </div>
   );
 
+  const normalizedRole = user ? normalizeRole(user.role) : null;
+  const canManageApiKeys = normalizedRole === 'lead' || normalizedRole === 'admin';
+
   return (
-    <div className="flex flex-col gap-4 h-full">
+    <div className="flex flex-col gap-4 pb-6">
 
       {/* ── Page header ── */}
       <div>
@@ -192,7 +201,7 @@ export default function ProfilePage() {
       </div>
 
       {/* ── Two-column layout ── */}
-      <div className="flex-1 grid grid-cols-[260px_1fr] gap-4 min-h-0">
+      <div className="grid grid-cols-1 md:grid-cols-[260px_1fr] gap-4 min-h-0">
 
         {/* ── Left: identity card ── */}
         <div className="rounded-xl border border-(--rs-neutral-grey-200) bg-white shadow-sm flex flex-col items-center justify-center p-5 gap-3 text-center">
@@ -224,6 +233,11 @@ export default function ProfilePage() {
 
           {/* Scrollable fields */}
           <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+            {isImpersonating && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                Read-only preview active: profile settings cannot be edited while viewing as another user.
+              </div>
+            )}
 
             {/* Identity — read-only, admin-owned */}
             <div>
@@ -246,6 +260,7 @@ export default function ProfilePage() {
 
             <div className="border-t border-(--rs-neutral-grey-100)" />
 
+            <fieldset disabled={isImpersonating || saving} className="space-y-4 disabled:opacity-70">
             {/* Password */}
             <div>
               <label htmlFor="password" className={labelCls}>New Password <span className="normal-case font-normal text-(--rs-neutral-grey-400)">(optional)</span></label>
@@ -326,6 +341,7 @@ export default function ProfilePage() {
                 ))}
               </div>
             </div>
+            </fieldset>
 
             {/* Compensation — read-only; only admins can change the rate */}
             <div className="border-t border-(--rs-neutral-grey-100)" />
@@ -371,7 +387,7 @@ export default function ProfilePage() {
               {error   && <p className="text-xs text-red-600 truncate">{error}</p>}
               {success && <p className="text-xs text-emerald-600">{success}</p>}
             </div>
-            <button type="submit" disabled={saving}
+            <button type="submit" disabled={saving || isImpersonating}
               className="shrink-0 inline-flex items-center gap-2 rounded-lg bg-(--rs-primary-500) px-5 py-2 text-sm font-semibold text-white hover:bg-(--rs-primary-600) transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer">
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               {saving ? 'Saving…' : 'Save Settings'}
@@ -379,6 +395,13 @@ export default function ProfilePage() {
           </div>
         </form>
       </div>
+
+      {canManageApiKeys && (
+        <ProfileApiKeys
+          isImpersonating={isImpersonating}
+          initialApiAccessEnabled={Boolean(user?.apiAccessEnabled ?? true)}
+        />
+      )}
     </div>
   );
 }

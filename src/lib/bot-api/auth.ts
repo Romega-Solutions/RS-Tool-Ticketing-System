@@ -5,12 +5,27 @@ import { KEY_COLUMNS, parseKey, pepper, verifyKey, type ApiKey } from './keys';
 import { ApiError, etag, unavailable } from './format';
 import { rateHit } from './rate-limit';
 import { audit } from './audit';
+import { resolveAccountVisibility, type AccountVisibility } from './visibility';
 
-export interface ReadContext { db: SupabaseClient; key: ApiKey; req: Request; params: Record<string, string>; }
+export interface ReadContext {
+  db: SupabaseClient;
+  key: ApiKey;
+  req: Request;
+  params: Record<string, string>;
+  visibility?: AccountVisibility;
+}
 export interface Representation { data: unknown; untrusted: string[]; }
 type RouteContext = { params: Promise<Record<string, string>> };
+type BotRouteHandler = {
+  (req: Request): Promise<Response>;
+  (req: Request, context: RouteContext): Promise<Response>;
+};
 type Handler = (context: ReadContext) => Promise<Representation>;
-export function botRoute(scope: 'tasks:read', handler: Handler, pattern: string) {
+export type BotScope = 'tasks:read' | 'portal:read';
+export type ToolGate = (visibility: AccountVisibility) => boolean;
+
+// [SPEC-portal-api-phase2 -> FR-005..FR-015 -> NFR-001 -> NFR-003]
+export function botRoute(scope: BotScope, handler: Handler, pattern: string, gate?: ToolGate): BotRouteHandler {
   return async (req: Request, context?: RouteContext): Promise<Response> => {
     const rid = randomUUID(), started = performance.now();
     const headers = new Headers({ 'X-Request-Id': rid, 'Cache-Control': 'private, no-store', Vary: 'Authorization' });
@@ -32,14 +47,42 @@ export function botRoute(scope: 'tasks:read', handler: Handler, pattern: string)
       }
       if (!verifyKey(token, candidate, secret)) throw new ApiError(401, 'unauthorized', 'Invalid credentials');
       key = candidate!;
-      if (!Array.isArray(key.scopes) || key.scopes.length !== 1 || key.scopes[0] !== scope) throw new ApiError(403, 'scope_denied', 'Scope denied');
-      if (!Number.isSafeInteger(key.id) || key.id <= 0 || !Array.isArray(key.project_ids) || key.project_ids.some(id => !Number.isSafeInteger(id) || id <= 0) || !Number.isSafeInteger(key.rate_read_per_min) || key.rate_read_per_min < 1) throw unavailable();
+      if (!Array.isArray(key.scopes) || key.scopes.length !== 1) {
+        throw new ApiError(403, 'scope_denied', 'Scope denied');
+      }
+      const keyScope = key.scopes[0];
+      const permitted =
+        keyScope === 'portal:read'
+          ? scope === 'tasks:read' || scope === 'portal:read'
+          : keyScope === 'tasks:read' && scope === 'tasks:read';
+      if (!permitted) throw new ApiError(403, 'scope_denied', 'Scope denied');
+      if (
+        !Number.isSafeInteger(key.id) || key.id <= 0 ||
+        !Array.isArray(key.project_ids) || key.project_ids.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+        !Number.isSafeInteger(key.rate_read_per_min) || key.rate_read_per_min < 1
+      ) {
+        throw unavailable();
+      }
+      let visibility: AccountVisibility | undefined;
+      if (keyScope === 'portal:read') {
+        if (!Number.isSafeInteger(key.user_id) || Number(key.user_id) <= 0 || key.project_ids.length !== 0) {
+          throw unavailable();
+        }
+        visibility = await resolveAccountVisibility(db, Number(key.user_id), {
+          includeAttendance: pattern === '/api/bot/v1/attendance' || pattern === '/api/bot/v1/dashboard',
+        });
+        if (gate && !gate(visibility)) {
+          throw new ApiError(403, 'tool_denied', 'Tool access denied');
+        }
+      } else if (key.user_id != null) {
+        throw unavailable();
+      }
       await rateHit(db, key);
       const before = new Date(Date.now() - 60000).toISOString();
       const used = await db.from('api_keys').update({ last_used_at: new Date().toISOString() }).eq('id', key.id).or(`last_used_at.is.null,last_used_at.lt.${before}`);
       if (used.error) throw unavailable();
       params = await context?.params ?? {};
-      const representation = await handler({ req, params, db, key });
+      const representation = await handler({ req, params, db, key, visibility });
       const url = new URL(req.url);
       const tag = etag({ v: 1, ...representation, selection: { path: url.pathname, query: [...url.searchParams].sort(([a], [b]) => a.localeCompare(b)) } });
       headers.set('ETag', tag);

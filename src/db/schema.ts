@@ -46,6 +46,8 @@ export const users = pgTable('users', {
   // toggles gate EMAIL delivery only. `email` is the master switch; the rest are
   // per-event. Default: everything ON, so existing users keep getting emails.
   notificationPrefs:      jsonb('notification_prefs').notNull().default(sql`'{"email":true,"mentions":true,"dueToday":true,"approvals":true,"projectAdded":true,"taskAdded":true}'::jsonb`),
+  // Admin toggle controlling whether this account may use/mint portal:read API keys.
+  apiAccessEnabled:       boolean('api_access_enabled').notNull().default(true),
 });
 
 export const timesheets = pgTable('timesheets', {
@@ -902,12 +904,15 @@ export const apiKeys = pgTable('api_keys', {
   revokedBy: integer('revoked_by').references(() => users.id, { onDelete: 'set null' }),
   revokeReason: text('revoke_reason'),
   rotatedFromId: bigint('rotated_from_id', { mode: 'number' }).references((): AnyPgColumn => apiKeys.id, { onDelete: 'set null' }),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }),
 }, t => [
+  index('api_keys_user_created_idx').on(t.userId, t.createdAt.desc()),
   check('api_keys_label_check', sql`length(${t.label}) BETWEEN 1 AND 200`),
   check('api_keys_key_prefix_check', sql`${t.keyPrefix} ~ '^[A-Za-z0-9_-]{8}$'`),
   check('api_keys_key_hash_check', sql`${t.keyHash} ~ '^[a-f0-9]{64}$'`),
-  check('api_keys_scopes_check', sql`${t.scopes} = ARRAY['tasks:read']::text[]`),
+  check('api_keys_scopes_check', sql`${t.scopes} = ARRAY['tasks:read']::text[] OR ${t.scopes} = ARRAY['portal:read']::text[]`),
   check('api_keys_project_ids_check', sql`array_position(${t.projectIds}, NULL) IS NULL AND coalesce(array_ndims(${t.projectIds}), 1) = 1 AND 0 < ALL(${t.projectIds})`),
+  check('api_keys_mode_binding_check', sql`(${t.scopes} = ARRAY['tasks:read']::text[] AND ${t.userId} IS NULL AND cardinality(${t.projectIds}) > 0) OR (${t.scopes} = ARRAY['portal:read']::text[] AND ${t.userId} IS NOT NULL AND ${t.projectIds} = '{}'::integer[])`),
   check('api_keys_rate_read_per_min_check', sql`${t.rateReadPerMin} > 0`),
 ]).enableRLS();
 export const apiAuditLog = pgTable('api_audit_log', {
