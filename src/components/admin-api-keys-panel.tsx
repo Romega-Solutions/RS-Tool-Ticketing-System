@@ -474,7 +474,10 @@ export function AdminApiKeysPanel({
                   className={selectCls}
                 >
                   <option value="">All key types</option>
-                  <option value="portal:read">Personal (portal:read)</option>
+                  <option value="portal:read">Personal Read (portal:read)</option>
+                  <option value="portal:create">Personal Create (portal:create)</option>
+                  <option value="portal:update">Personal Update (portal:update)</option>
+                  <option value="portal:delete">Personal Delete (portal:delete)</option>
                   <option value="tasks:read">Project Bot (tasks:read)</option>
                 </select>
                 <select
@@ -530,7 +533,7 @@ export function AdminApiKeysPanel({
                   </thead>
                   <tbody className="divide-y divide-(--rs-neutral-grey-100)">
                     {keys.map((item) => {
-                      const isPortal = item.scopes.includes('portal:read');
+                      const isPortal = item.scopes.some((s) => s.startsWith('portal:'));
                       const ipCount = item.allowedIps?.length ?? 0;
                       const domainCount = item.allowedDomains?.length ?? 0;
                       return (
@@ -554,7 +557,9 @@ export function AdminApiKeysPanel({
                                   )}
                                 </div>
                                 <div className="text-xs text-(--rs-neutral-grey-400)">
-                                  portal:read{item.ownerApiAccessEnabled === false ? ' (AI access blocked)' : ''}
+                                  {item.scopes.join(', ')}
+                                  {item.projects.length > 0 ? ` · ${item.projects.map((p) => p.identifier).join(', ')}` : ''}
+                                  {item.ownerApiAccessEnabled === false ? ' (AI access blocked)' : ''}
                                 </div>
                               </div>
                             ) : (

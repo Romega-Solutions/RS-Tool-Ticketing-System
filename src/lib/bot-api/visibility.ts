@@ -31,12 +31,14 @@ export interface AccountVisibility {
   canSeeTimeApprovals: boolean;
   canAccessWeeklyReports: boolean;
   visibleProjectIds: 'all' | number[];
+  memberProjectIds?: number[];
   visibleAttendanceUserIds: 'all' | number[] | null;
   loadVisibleAttendanceUserIds: () => Promise<'all' | number[]>;
 }
 
 export interface VisibilityOptions {
   includeAttendance?: boolean;
+  includeMemberProjects?: boolean;
 }
 
 type UserVisibilityRow = {
@@ -104,6 +106,7 @@ export async function resolveAccountVisibility(
     : [];
 
   let visibleProjectIds: 'all' | number[] = 'all';
+  let memberProjectIds: number[] | undefined;
   let hasDirectReportsFlag = isAdmin;
 
   if (!isAdmin) {
@@ -120,6 +123,7 @@ export async function resolveAccountVisibility(
       }
     }
     visibleProjectIds = [...uniqueProjects].sort((a, b) => a - b);
+    memberProjectIds = visibleProjectIds;
 
     const reportingRows = checkedResult(reportingRes).data as Array<{ user_id: number }> | null;
     const directIds = (reportingRows ?? [])
@@ -138,6 +142,18 @@ export async function resolveAccountVisibility(
     } else {
       hasDirectReportsFlag = false;
     }
+  } else if (options.includeMemberProjects) {
+    const membersRes = checkedResult(
+      await db.from('project_members').select('project_id').eq('user_id', userId).order('project_id'),
+    );
+    const memberRows = membersRes.data as Array<{ project_id: number }> | null;
+    const uniqueProjects = new Set<number>();
+    for (const row of memberRows ?? []) {
+      if (Number.isSafeInteger(row.project_id) && row.project_id > 0) {
+        uniqueProjects.add(row.project_id);
+      }
+    }
+    memberProjectIds = [...uniqueProjects].sort((a, b) => a - b);
   }
 
   const timeApprovalsVisible = canSeeTimeApprovals(role, hasDirectReportsFlag);
@@ -197,6 +213,7 @@ export async function resolveAccountVisibility(
     canSeeTimeApprovals: timeApprovalsVisible,
     canAccessWeeklyReports: weeklyReportsVisible,
     visibleProjectIds,
+    ...(memberProjectIds !== undefined ? { memberProjectIds } : {}),
     visibleAttendanceUserIds: attendanceCache,
     loadVisibleAttendanceUserIds,
   };
@@ -206,4 +223,40 @@ export async function resolveAccountVisibility(
   }
 
   return visibility;
+}
+
+function normalizePositiveIds(ids: readonly number[]): number[] {
+  const unique = new Set<number>();
+  for (const id of ids) {
+    if (Number.isSafeInteger(id) && id > 0) unique.add(id);
+  }
+  return [...unique].sort((a, b) => a - b);
+}
+
+/**
+ * Intersect account-visible projects with optional key-level project_ids pin.
+ */
+export function applyKeyProjectFilter(
+  visibleProjectIds: 'all' | number[],
+  keyProjectIds: readonly number[],
+): 'all' | number[] {
+  const pinned = normalizePositiveIds(keyProjectIds);
+  if (pinned.length === 0) return visibleProjectIds;
+  if (visibleProjectIds === 'all') return pinned;
+  const allowed = new Set(pinned);
+  return visibleProjectIds.filter((id) => allowed.has(id));
+}
+
+/**
+ * Compute hard project write boundary: active project_members intersected with optional key pin.
+ */
+export function resolveWritableProjectIds(
+  memberProjectIds: readonly number[],
+  keyProjectIds: readonly number[],
+): number[] {
+  const members = normalizePositiveIds(memberProjectIds);
+  const pinned = normalizePositiveIds(keyProjectIds);
+  if (pinned.length === 0) return members;
+  const allowed = new Set(pinned);
+  return members.filter((id) => allowed.has(id));
 }

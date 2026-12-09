@@ -8,13 +8,14 @@ import { generateKey, hashKey, pepper } from '@/lib/bot-api/keys';
 import { evaluateGeoAccess } from '@/lib/bot-api/geo';
 import { resolveKeyExpiresAt } from '@/lib/bot-api/lifecycle';
 import { recordApiGeoBlocked } from '@/lib/bot-api/audit';
+import { isPortalKeyScopes } from '@/lib/bot-api/scopes';
 import { recordAudit } from '@/lib/audit';
 
 export const runtime = 'nodejs';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 const REDACTED_KEY_COLUMNS =
-  'id, label, key_prefix, scopes, rate_read_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id, allowed_ips, allowed_domains, rotation_mode';
+  'id, label, key_prefix, scopes, project_ids, rate_read_per_min, rate_write_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id, allowed_ips, allowed_domains, rotation_mode';
 
 const rotateBodySchema = z.object({
   mode: z.enum(['graceful', 'instant']).optional(),
@@ -27,7 +28,9 @@ type KeyDbRow = {
   label: string;
   key_prefix: string;
   scopes: string[];
+  project_ids?: number[] | null;
   rate_read_per_min: number;
+  rate_write_per_min?: number | null;
   created_at: string;
   last_used_at: string | null;
   expires_at: string;
@@ -86,7 +89,9 @@ function toRedactedKey(row: KeyDbRow) {
     label: row.label,
     keyPrefix: row.key_prefix,
     scopes: row.scopes,
+    projectIds: row.project_ids ?? [],
     rateReadPerMin: row.rate_read_per_min,
+    rateWritePerMin: row.rate_write_per_min ?? 30,
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at,
     expiresAt: row.expires_at,
@@ -180,8 +185,7 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
   if (
     !predecessor ||
     predecessor.user_id !== session.id ||
-    !Array.isArray(predecessor.scopes) ||
-    !predecessor.scopes.includes('portal:read')
+    !isPortalKeyScopes(predecessor.scopes)
   ) {
     throw notFound('API key not found');
   }
@@ -212,8 +216,8 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
       label: predecessor.label,
       key_prefix: prefix,
       key_hash: keyHash,
-      scopes: ['portal:read'],
-      project_ids: [],
+      scopes: predecessor.scopes,
+      project_ids: predecessor.project_ids ?? [],
       user_id: session.id,
       created_by: session.id,
       rotated_from_id: predecessor.id,
@@ -249,7 +253,8 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
       rotatedFromId: predecessor.id,
       previousKeyPrefix: predecessor.key_prefix,
       label: row.label,
-      scope: 'portal:read',
+      scopes: row.scopes,
+      projectIds: row.project_ids ?? [],
       mode,
       expiresAt: row.expires_at,
     },

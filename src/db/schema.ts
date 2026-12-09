@@ -896,6 +896,7 @@ export const apiKeys = pgTable('api_keys', {
   scopes: text('scopes').array().notNull().default(sql`ARRAY['tasks:read']::text[]`),
   projectIds: integer('project_ids').array().notNull().default(sql`'{}'`),
   rateReadPerMin: integer('rate_read_per_min').notNull().default(120),
+  rateWritePerMin: integer('rate_write_per_min').notNull().default(30),
   createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
@@ -914,10 +915,11 @@ export const apiKeys = pgTable('api_keys', {
   check('api_keys_label_check', sql`length(${t.label}) BETWEEN 1 AND 200`),
   check('api_keys_key_prefix_check', sql`${t.keyPrefix} ~ '^[A-Za-z0-9_-]{8}$'`),
   check('api_keys_key_hash_check', sql`${t.keyHash} ~ '^[a-f0-9]{64}$'`),
-  check('api_keys_scopes_check', sql`${t.scopes} = ARRAY['tasks:read']::text[] OR ${t.scopes} = ARRAY['portal:read']::text[]`),
+  check('api_keys_scopes_check', sql`${t.scopes} = ARRAY['tasks:read']::text[] OR (array_position(${t.scopes}, NULL) IS NULL AND coalesce(array_ndims(${t.scopes}), 1) = 1 AND cardinality(${t.scopes}) BETWEEN 1 AND 4 AND ${t.scopes} <@ ARRAY['portal:read', 'portal:create', 'portal:update', 'portal:delete']::text[])`),
   check('api_keys_project_ids_check', sql`array_position(${t.projectIds}, NULL) IS NULL AND coalesce(array_ndims(${t.projectIds}), 1) = 1 AND 0 < ALL(${t.projectIds})`),
-  check('api_keys_mode_binding_check', sql`(${t.scopes} = ARRAY['tasks:read']::text[] AND ${t.userId} IS NULL AND cardinality(${t.projectIds}) > 0) OR (${t.scopes} = ARRAY['portal:read']::text[] AND ${t.userId} IS NOT NULL AND ${t.projectIds} = '{}'::integer[])`),
+  check('api_keys_mode_binding_check', sql`(${t.scopes} = ARRAY['tasks:read']::text[] AND ${t.userId} IS NULL AND cardinality(${t.projectIds}) > 0) OR (${t.scopes} <@ ARRAY['portal:read', 'portal:create', 'portal:update', 'portal:delete']::text[] AND cardinality(${t.scopes}) >= 1 AND ${t.userId} IS NOT NULL)`),
   check('api_keys_rate_read_per_min_check', sql`${t.rateReadPerMin} > 0`),
+  check('api_keys_rate_write_per_min_check', sql`${t.rateWritePerMin} > 0`),
   check('api_keys_allowed_ips_check', sql`array_position(${t.allowedIps}, NULL) IS NULL AND coalesce(array_ndims(${t.allowedIps}), 1) = 1 AND cardinality(${t.allowedIps}) <= 50`),
   check('api_keys_allowed_domains_check', sql`array_position(${t.allowedDomains}, NULL) IS NULL AND coalesce(array_ndims(${t.allowedDomains}), 1) = 1 AND cardinality(${t.allowedDomains}) <= 50`),
   check('api_keys_rotation_mode_check', sql`${t.rotationMode} IS NULL OR ${t.rotationMode} IN ('graceful', 'instant')`),
@@ -945,8 +947,28 @@ export const apiRateCounters = pgTable('api_rate_counters', {
   bucket: text('bucket').notNull(), windowStart: timestamp('window_start', { withTimezone: true }).notNull(),
   count: integer('count').notNull().default(0),
 }, t => [primaryKey({ columns: [t.keyId, t.bucket, t.windowStart] }),
-  check('api_rate_counters_bucket_check', sql`${t.bucket} = 'read:minute'`),
+  check('api_rate_counters_bucket_check', sql`${t.bucket} IN ('read:minute', 'write:minute')`),
   check('api_rate_counters_count_check', sql`${t.count} >= 0`)]).enableRLS();
+
+export const apiIdempotencyKeys = pgTable('api_idempotency_keys', {
+  keyId: bigint('key_id', { mode: 'number' }).notNull().references(() => apiKeys.id, { onDelete: 'cascade' }),
+  method: text('method').notNull(),
+  route: text('route').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  status: smallint('status').notNull(),
+  responseBody: jsonb('response_body').notNull(),
+  resourceId: integer('resource_id'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull().default(sql`now() + interval '24 hours'`),
+}, t => [
+  primaryKey({ columns: [t.keyId, t.method, t.route, t.idempotencyKey] }),
+  index('api_idempotency_keys_expires_idx').on(t.expiresAt),
+  check('api_idempotency_keys_method_check', sql`${t.method} IN ('POST')`),
+  check('api_idempotency_keys_route_check', sql`length(${t.route}) BETWEEN 1 AND 255`),
+  check('api_idempotency_keys_key_check', sql`length(${t.idempotencyKey}) BETWEEN 1 AND 128`),
+  check('api_idempotency_keys_hash_check', sql`${t.requestHash} ~ '^[a-f0-9]{64}$'`),
+]).enableRLS();
 
 // ── Activity v2 & Tool Utilization Telemetry (drizzle/0024) ──────────────
 // Server-only tables (RLS enabled, no client grants).

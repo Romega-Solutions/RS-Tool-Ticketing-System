@@ -37,7 +37,14 @@ export function deriveAuditOutcome(
 ): ApiAuditOutcome {
   if (status >= 200 && status < 400) return 'allowed';
   if (code === 'geo_restricted') return 'geo_blocked';
-  if (code === 'scope_denied' || code === 'tool_denied' || code === 'origin_denied') return 'scope_denied';
+  if (
+    code === 'scope_denied' ||
+    code === 'tool_denied' ||
+    code === 'origin_denied' ||
+    code === 'project_forbidden'
+  ) {
+    return 'scope_denied';
+  }
   if (code === 'rate_limited' || status === 429) return 'rate_limited';
   if (isRevokedAttempt) return 'revoked';
   if (status === 401 || code === 'unauthorized') return 'unauthorized';

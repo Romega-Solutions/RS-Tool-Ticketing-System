@@ -3,12 +3,13 @@ import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { route, requireAdmin, HttpError, badRequest, forbidden } from '@/lib/api';
 import { normalizeRole, roleDisplayLabel } from '@/lib/rbac';
+import { isPortalKeyScopes, PORTAL_SCOPES } from '@/lib/bot-api/scopes';
 
 export const runtime = 'nodejs';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 const ADMIN_KEY_COLUMNS =
-  'id, label, key_prefix, scopes, project_ids, rate_read_per_min, created_by, created_at, last_used_at, expires_at, revoked_at, revoked_by, revoke_reason, rotated_from_id, user_id, allowed_ips, allowed_domains, rotation_mode';
+  'id, label, key_prefix, scopes, project_ids, rate_read_per_min, rate_write_per_min, created_by, created_at, last_used_at, expires_at, revoked_at, revoked_by, revoke_reason, rotated_from_id, user_id, allowed_ips, allowed_domains, rotation_mode';
 
 const querySchema = z.object({
   userId: z
@@ -17,7 +18,7 @@ const querySchema = z.object({
     .refine((v) => Number.isSafeInteger(Number(v)) && Number(v) <= 2147483647, 'Invalid userId')
     .transform(Number)
     .optional(),
-  scope: z.enum(['tasks:read', 'portal:read']).optional(),
+  scope: z.enum(['tasks:read', ...PORTAL_SCOPES]).optional(),
   status: z.enum(['active', 'revoked', 'expired']).optional(),
 }).strict();
 
@@ -28,6 +29,7 @@ type ApiKeyRow = {
   scopes: string[];
   project_ids: number[];
   rate_read_per_min: number;
+  rate_write_per_min?: number | null;
   created_by: number | null;
   created_at: string;
   last_used_at: string | null;
@@ -125,7 +127,7 @@ export const GET = noStoreRoute(async (req: Request) => {
 
   for (const row of allRows) {
     if (keyStatus(row, nowMs) === 'active') active += 1;
-    if (Array.isArray(row.scopes) && row.scopes.includes('portal:read')) portalKeys += 1;
+    if (isPortalKeyScopes(row.scopes)) portalKeys += 1;
     if (Array.isArray(row.scopes) && row.scopes.includes('tasks:read')) botKeys += 1;
   }
 
@@ -155,6 +157,7 @@ export const GET = noStoreRoute(async (req: Request) => {
       projectIds: row.project_ids ?? [],
       projects,
       rateReadPerMin: row.rate_read_per_min,
+      rateWritePerMin: row.rate_write_per_min ?? 30,
       createdAt: row.created_at,
       createdBy: row.created_by,
       createdByName: creator?.name ?? null,
