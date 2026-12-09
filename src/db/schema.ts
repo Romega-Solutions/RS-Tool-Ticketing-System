@@ -905,6 +905,10 @@ export const apiKeys = pgTable('api_keys', {
   revokeReason: text('revoke_reason'),
   rotatedFromId: bigint('rotated_from_id', { mode: 'number' }).references((): AnyPgColumn => apiKeys.id, { onDelete: 'set null' }),
   userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }),
+  allowedIps: text('allowed_ips').array().notNull().default(sql`'{}'::text[]`),
+  allowedDomains: text('allowed_domains').array().notNull().default(sql`'{}'::text[]`),
+  rotationMode: text('rotation_mode'),
+  expiryRemindedAt: timestamp('expiry_reminded_at', { withTimezone: true }),
 }, t => [
   index('api_keys_user_created_idx').on(t.userId, t.createdAt.desc()),
   check('api_keys_label_check', sql`length(${t.label}) BETWEEN 1 AND 200`),
@@ -914,16 +918,28 @@ export const apiKeys = pgTable('api_keys', {
   check('api_keys_project_ids_check', sql`array_position(${t.projectIds}, NULL) IS NULL AND coalesce(array_ndims(${t.projectIds}), 1) = 1 AND 0 < ALL(${t.projectIds})`),
   check('api_keys_mode_binding_check', sql`(${t.scopes} = ARRAY['tasks:read']::text[] AND ${t.userId} IS NULL AND cardinality(${t.projectIds}) > 0) OR (${t.scopes} = ARRAY['portal:read']::text[] AND ${t.userId} IS NOT NULL AND ${t.projectIds} = '{}'::integer[])`),
   check('api_keys_rate_read_per_min_check', sql`${t.rateReadPerMin} > 0`),
+  check('api_keys_allowed_ips_check', sql`array_position(${t.allowedIps}, NULL) IS NULL AND coalesce(array_ndims(${t.allowedIps}), 1) = 1 AND cardinality(${t.allowedIps}) <= 50`),
+  check('api_keys_allowed_domains_check', sql`array_position(${t.allowedDomains}, NULL) IS NULL AND coalesce(array_ndims(${t.allowedDomains}), 1) = 1 AND cardinality(${t.allowedDomains}) <= 50`),
+  check('api_keys_rotation_mode_check', sql`${t.rotationMode} IS NULL OR ${t.rotationMode} IN ('graceful', 'instant')`),
 ]).enableRLS();
 export const apiAuditLog = pgTable('api_audit_log', {
   id: bigserial('id', { mode: 'number' }).primaryKey(),
   keyId: bigint('key_id', { mode: 'number' }).references(() => apiKeys.id, { onDelete: 'set null' }),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
   keyPrefix: text('key_prefix'), botLabel: text('bot_label'),
+  keyScopes: text('key_scopes').array(),
   requestId: text('request_id').notNull(), method: text('method').notNull(), route: text('route').notNull(),
   taskId: integer('task_id'), status: smallint('status').notNull(), errorCode: text('error_code'),
   durationMs: integer('duration_ms'), ip: text('ip'),
+  country: text('country'), region: text('region'), outcome: text('outcome'), userAgent: text('user_agent'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, t => [index('api_audit_log_created_idx').on(t.createdAt.desc()), index('api_audit_log_key_created_idx').on(t.keyId, t.createdAt.desc())]).enableRLS();
+}, t => [
+  index('api_audit_log_created_idx').on(t.createdAt.desc()),
+  index('api_audit_log_key_created_idx').on(t.keyId, t.createdAt.desc()),
+  index('api_audit_log_user_created_idx').on(t.userId, t.createdAt.desc()),
+  index('api_audit_log_outcome_created_idx').on(t.outcome, t.createdAt.desc()),
+  check('api_audit_log_outcome_check', sql`${t.outcome} IS NULL OR ${t.outcome} IN ('allowed', 'geo_blocked', 'scope_denied', 'rate_limited', 'revoked', 'unauthorized', 'error')`),
+]).enableRLS();
 export const apiRateCounters = pgTable('api_rate_counters', {
   keyId: bigint('key_id', { mode: 'number' }).notNull().references(() => apiKeys.id, { onDelete: 'cascade' }),
   bucket: text('bucket').notNull(), windowStart: timestamp('window_start', { withTimezone: true }).notNull(),

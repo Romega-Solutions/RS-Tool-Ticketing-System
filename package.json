@@ -7,6 +7,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
+    "check:secrets": "node scripts/check-api-secrets.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "verify": "npm run lint && npm run build"

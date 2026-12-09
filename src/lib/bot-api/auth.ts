@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { KEY_COLUMNS, parseKey, pepper, verifyKey, type ApiKey } from './keys';
+import { KEY_COLUMNS, parseKey, pepper, verifyKey, verifyKeyDigestOnly, type ApiKey } from './keys';
 import { ApiError, etag, unavailable } from './format';
 import { rateHit } from './rate-limit';
-import { audit } from './audit';
+import { audit, deriveAuditOutcome } from './audit';
+import { evaluateGeoAccess, isOriginAllowed } from './geo';
 import { resolveAccountVisibility, type AccountVisibility } from './visibility';
 
 export interface ReadContext {
@@ -31,22 +32,55 @@ export function botRoute(scope: BotScope, handler: Handler, pattern: string, gat
     const headers = new Headers({ 'X-Request-Id': rid, 'Cache-Control': 'private, no-store', Vary: 'Authorization' });
     let db: SupabaseClient | undefined, key: ApiKey | null = null, status = 200, code: string | undefined, body: unknown;
     let params: Record<string, string> = {};
+    let revokedAttempt = false;
+    let geoDecision: ReturnType<typeof evaluateGeoAccess> | null = null;
     try {
       db = createAdminClient();
       if (req.method !== 'GET') { headers.set('Allow', 'GET'); throw new ApiError(405, 'method_not_allowed', 'Method not allowed'); }
-      if (req.headers.has('Origin')) throw new ApiError(403, 'origin_denied', 'Browser requests are not allowed');
-      const secret = pepper();
+
+      const originHeader = req.headers.get('Origin');
       const auth = req.headers.get('Authorization') ?? '';
       const token = /^Bearer ([^ ]+)$/.exec(auth)?.[1] ?? '';
       const parsed = parseKey(token);
+
+      if (!parsed && originHeader !== null) {
+        geoDecision = evaluateGeoAccess(req.headers, null);
+        if (!geoDecision.allowed) {
+          throw new ApiError(403, 'geo_restricted', 'Access restricted to allowed regions');
+        }
+        throw new ApiError(403, 'origin_denied', 'Browser requests are not allowed');
+      }
+
+      const secret = pepper();
       let candidate: ApiKey | null = null;
       if (parsed) {
         const result = await db.from('api_keys').select(KEY_COLUMNS).eq('key_prefix', parsed.prefix).maybeSingle();
         if (result.error) throw unavailable();
         candidate = result.data as ApiKey | null;
       }
-      if (!verifyKey(token, candidate, secret)) throw new ApiError(401, 'unauthorized', 'Invalid credentials');
-      key = candidate!;
+
+      const verified = verifyKey(token, candidate, secret);
+      if (verified) {
+        key = candidate!;
+      } else if (candidate && candidate.revoked_at != null && verifyKeyDigestOnly(token, candidate, secret)) {
+        revokedAttempt = true;
+      }
+
+      geoDecision = evaluateGeoAccess(req.headers, key?.allowed_ips ?? null);
+      if (!geoDecision.allowed) {
+        throw new ApiError(403, 'geo_restricted', 'Access restricted to allowed regions');
+      }
+
+      if (originHeader !== null) {
+        if (!key || !isOriginAllowed(originHeader, key.allowed_domains)) {
+          throw new ApiError(403, 'origin_denied', 'Browser requests are not allowed');
+        }
+        headers.set('Access-Control-Allow-Origin', originHeader);
+        headers.set('Vary', 'Authorization, Origin');
+      }
+
+      if (!key) throw new ApiError(401, 'unauthorized', 'Invalid credentials');
+
       if (!Array.isArray(key.scopes) || key.scopes.length !== 1) {
         throw new ApiError(403, 'scope_denied', 'Scope denied');
       }
@@ -99,7 +133,19 @@ export function botRoute(scope: BotScope, handler: Handler, pattern: string, gat
     try {
       if (!db) throw unavailable();
       const id = params.id && /^\d+$/.test(params.id) ? Number(params.id) : undefined;
-      await audit(db, req, key, { rid, method: req.method, route: pattern, taskId: pattern.includes('/tasks/{id}') && Number.isSafeInteger(id) && Number(id) > 0 && Number(id) <= 2147483647 ? id : undefined, status, code, duration: performance.now() - started });
+      await audit(db, req, key, {
+        rid,
+        method: req.method,
+        route: pattern,
+        taskId: pattern.includes('/tasks/{id}') && Number.isSafeInteger(id) && Number(id) > 0 && Number(id) <= 2147483647 ? id : undefined,
+        status,
+        code,
+        duration: performance.now() - started,
+        outcome: deriveAuditOutcome(status, code, revokedAttempt),
+        country: geoDecision?.country,
+        region: geoDecision?.region,
+        ip: geoDecision?.ip,
+      });
     } catch {
       status = 503; headers.delete('ETag'); headers.delete('Retry-After');
       body = { ok: false, rid, error: { code: 'unavailable', msg: 'Service unavailable' } };

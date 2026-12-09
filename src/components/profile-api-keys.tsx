@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Check,
   Copy,
@@ -22,6 +23,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  type ApiAuditLogItem,
+  formatManilaDateTime,
+  OutcomeBadge,
+} from '@/components/api-key-audit-shared';
 
 export interface ProfileApiKey {
   id: number;
@@ -34,6 +40,9 @@ export interface ProfileApiKey {
   expiresAt: string;
   revokedAt: string | null;
   rotatedFromId: number | null;
+  allowedIps?: string[];
+  allowedDomains?: string[];
+  rotationMode?: string | null;
   status: 'active' | 'revoked' | 'expired';
   hasLiveSuccessor: boolean;
 }
@@ -43,18 +52,108 @@ export interface ProfileApiKeysProps {
   initialApiAccessEnabled: boolean;
 }
 
-function formatDateTime(iso: string | null): string {
-  if (!iso) return 'Never';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
+type ExpiryPreset = 30 | 60 | 90 | 'custom';
+type RotationMode = 'graceful' | 'instant';
+
+const DAY_MS = 86_400_000;
+
+function manilaDateInputValue(offsetDays: number): string {
+  return new Date(Date.now() + offsetDays * DAY_MS).toLocaleDateString('en-CA', {
     timeZone: 'Asia/Manila',
   });
+}
+
+function buildExpiryPayload(
+  preset: ExpiryPreset,
+  customDate: string,
+): { ok: true; payload: { expiresInDays?: number; expiresAt?: string }; previewIso: string } | { ok: false; error: string } {
+  if (preset !== 'custom') {
+    return {
+      ok: true,
+      payload: { expiresInDays: preset },
+      previewIso: new Date(Date.now() + preset * DAY_MS).toISOString(),
+    };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(customDate)) {
+    return { ok: false, error: 'Please pick a valid custom expiration date.' };
+  }
+  const parsedMs = Date.parse(`${customDate}T23:59:59+08:00`);
+  if (!Number.isFinite(parsedMs)) {
+    return { ok: false, error: 'Invalid custom expiration date.' };
+  }
+  const nowMs = Date.now();
+  const minMs = nowMs + DAY_MS + 60_000;
+  const maxMs = nowMs + 365 * DAY_MS - 60_000;
+  if (parsedMs < nowMs + DAY_MS - 60_000) {
+    return { ok: false, error: 'Expiration date must be at least 1 day from today.' };
+  }
+  if (parsedMs > nowMs + 365 * DAY_MS + 60_000) {
+    return { ok: false, error: 'Expiration date cannot exceed 365 days from today.' };
+  }
+  const clampedMs = Math.min(Math.max(parsedMs, minMs), maxMs);
+  const iso = new Date(clampedMs).toISOString();
+  return { ok: true, payload: { expiresAt: iso }, previewIso: iso };
+}
+
+function ExpirySelector({
+  idPrefix,
+  preset,
+  customDate,
+  onPresetChange,
+  onCustomDateChange,
+}: {
+  idPrefix: string;
+  preset: ExpiryPreset;
+  customDate: string;
+  onPresetChange: (preset: ExpiryPreset) => void;
+  onCustomDateChange: (date: string) => void;
+}) {
+  const minDate = useMemo(() => manilaDateInputValue(1), []);
+  const maxDate = useMemo(() => manilaDateInputValue(365), []);
+  const preview = useMemo(() => buildExpiryPayload(preset, customDate), [preset, customDate]);
+
+  return (
+    <div className="space-y-2">
+      <span className="block text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">
+        Expiration (1 to 365 days)
+      </span>
+      <div className="grid grid-cols-4 gap-1.5">
+        {([30, 60, 90, 'custom'] as const).map((opt) => {
+          const active = preset === opt;
+          return (
+            <button
+              key={String(opt)}
+              type="button"
+              onClick={() => onPresetChange(opt)}
+              className={`rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                active
+                  ? 'border-(--rs-primary-500) bg-(--rs-primary-50) text-(--rs-primary-700)'
+                  : 'border-(--rs-neutral-grey-200) bg-white text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)'
+              }`}
+            >
+              {opt === 'custom' ? 'Custom' : `${opt} days`}
+            </button>
+          );
+        })}
+      </div>
+      {preset === 'custom' && (
+        <input
+          id={`${idPrefix}-custom-expiry`}
+          type="date"
+          min={minDate}
+          max={maxDate}
+          value={customDate}
+          onChange={(e) => onCustomDateChange(e.target.value)}
+          className="w-full rounded-lg border border-(--rs-neutral-grey-200) px-3 py-1.5 text-sm text-(--rs-neutral-grey-900) outline-none focus:border-(--rs-primary-400) focus:ring-2 focus:ring-(--rs-primary-100)"
+        />
+      )}
+      <p className="text-[11px] text-(--rs-neutral-grey-500)">
+        {preview.ok
+          ? `Expires (Asia/Manila): ${formatManilaDateTime(preview.previewIso)}`
+          : preview.error}
+      </p>
+    </div>
+  );
 }
 
 function StatusBadge({ item }: { item: ProfileApiKey }) {
@@ -96,10 +195,17 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
 
   const [createOpen, setCreateOpen] = useState(false);
   const [label, setLabel] = useState('');
+  const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>(90);
+  const [createCustomDate, setCreateCustomDate] = useState(() => manilaDateInputValue(90));
   const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
 
   const [pendingRotate, setPendingRotate] = useState<ProfileApiKey | null>(null);
+  const [rotateMode, setRotateMode] = useState<RotationMode>('graceful');
+  const [rotateExpiryPreset, setRotateExpiryPreset] = useState<ExpiryPreset>(90);
+  const [rotateCustomDate, setRotateCustomDate] = useState(() => manilaDateInputValue(90));
+  const [rotateError, setRotateError] = useState('');
+
   const [pendingRevoke, setPendingRevoke] = useState<ProfileApiKey | null>(null);
   const [mutating, setMutating] = useState(false);
 
@@ -107,9 +213,14 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
     label: string;
     plaintextToken: string;
     rotated: boolean;
+    rotationMode?: RotationMode;
   } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const [logs, setLogs] = useState<ApiAuditLogItem[]>([]);
+  const [logsLoading, setLogsLoading] = useState(!isImpersonating);
+  const [logsOutcome, setLogsOutcome] = useState('');
 
   const applyKeysPayload = useCallback((data: {
     apiAccessEnabled?: boolean;
@@ -147,6 +258,27 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
     }
   }, [applyKeysPayload, isImpersonating]);
 
+  const fetchLogsData = useCallback(async (outcomeFilter: string) => {
+    const params = new URLSearchParams({ limit: '25' });
+    if (outcomeFilter) params.set('outcome', outcomeFilter);
+    const res = await fetch(`/api/profile/api-keys/logs?${params.toString()}`, { cache: 'no-store' });
+    const data = (await res.json().catch(() => ({}))) as { logs?: ApiAuditLogItem[] };
+    return { ok: res.ok, logs: Array.isArray(data.logs) ? data.logs : [] };
+  }, []);
+
+  const loadLogs = useCallback(async (outcomeFilter = logsOutcome) => {
+    if (isImpersonating) return;
+    setLogsLoading(true);
+    try {
+      const { ok, logs: nextLogs } = await fetchLogsData(outcomeFilter);
+      if (ok) setLogs(nextLogs);
+    } catch {
+      // Non-blocking activity fetch
+    } finally {
+      setLogsLoading(false);
+    }
+  }, [fetchLogsData, isImpersonating, logsOutcome]);
+
   useEffect(() => {
     if (isImpersonating) return;
     let cancelled = false;
@@ -175,6 +307,22 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
     return () => { cancelled = true; };
   }, [applyKeysPayload, isImpersonating]);
 
+  useEffect(() => {
+    if (isImpersonating) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { ok, logs: nextLogs } = await fetchLogsData(logsOutcome);
+        if (!cancelled && ok) setLogs(nextLogs);
+      } catch {
+        // Non-blocking activity fetch
+      } finally {
+        if (!cancelled) setLogsLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [fetchLogsData, isImpersonating, logsOutcome]);
+
   const closeReveal = () => {
     setRevealed(null);
     setCopiedToken(false);
@@ -189,13 +337,18 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
       setCreateError('Please enter a name for this key.');
       return;
     }
+    const expiry = buildExpiryPayload(createExpiryPreset, createCustomDate);
+    if (!expiry.ok) {
+      setCreateError(expiry.error);
+      return;
+    }
     setCreating(true);
     setCreateError('');
     try {
       const res = await fetch('/api/profile/api-keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label: trimmed }),
+        body: JSON.stringify({ label: trimmed, ...expiry.payload }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         key?: ProfileApiKey;
@@ -204,6 +357,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
       };
       if (!res.ok || !data.key || !data.plaintextToken) {
         setCreateError(data.error ?? 'Failed to create API key');
+        if (res.status === 403) void loadLogs();
         return;
       }
       setCreateOpen(false);
@@ -213,7 +367,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
         plaintextToken: data.plaintextToken,
         rotated: false,
       });
-      await loadKeys();
+      await Promise.all([loadKeys(), loadLogs()]);
     } catch {
       setCreateError('Request failed. Please try again.');
     } finally {
@@ -223,23 +377,37 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
 
   const handleRotate = async () => {
     if (!pendingRotate || isImpersonating || !apiAccessEnabled) return;
+    const expiry = buildExpiryPayload(rotateExpiryPreset, rotateCustomDate);
+    if (!expiry.ok) {
+      setRotateError(expiry.error);
+      return;
+    }
     setMutating(true);
+    setRotateError('');
     setError('');
     try {
       const res = await fetch(`/api/profile/api-keys/${pendingRotate.id}/rotate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ mode: rotateMode, ...expiry.payload }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         key?: ProfileApiKey;
         plaintextToken?: string;
+        mode?: RotationMode;
         error?: string;
       };
       if (!res.ok || !data.key || !data.plaintextToken) {
+        if (res.status === 400) {
+          setRotateError(data.error ?? 'Invalid rotation settings');
+          return;
+        }
         setPendingRotate(null);
         setError(data.error ?? 'Failed to rotate API key');
-        if (res.status === 403 || res.status === 409) void loadKeys({ clearError: false });
+        if (res.status === 403 || res.status === 409) {
+          void loadKeys({ clearError: false });
+          void loadLogs();
+        }
         return;
       }
       setPendingRotate(null);
@@ -247,8 +415,9 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
         label: data.key.label,
         plaintextToken: data.plaintextToken,
         rotated: true,
+        rotationMode: data.mode ?? rotateMode,
       });
-      await loadKeys();
+      await Promise.all([loadKeys(), loadLogs()]);
     } catch {
       setPendingRotate(null);
       setError('Request failed. Please try again.');
@@ -275,7 +444,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
         return;
       }
       setPendingRevoke(null);
-      await loadKeys();
+      await Promise.all([loadKeys(), loadLogs()]);
     } catch {
       setPendingRevoke(null);
       setError('Request failed. Please try again.');
@@ -323,7 +492,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
               )}
             </div>
             <p className="text-xs text-(--rs-neutral-grey-500) mt-0.5">
-              Connect AI assistants like Claude or Cursor to read the same RS Portal data your account can see. Keys are read-only and expire after 90 days.
+              Connect AI assistants like Claude or Cursor to read the same RS Portal data your account can see. Choose custom lifetimes up to 1 year.
             </p>
           </div>
         </div>
@@ -332,6 +501,8 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
           type="button"
           onClick={() => {
             setLabel('');
+            setCreateExpiryPreset(90);
+            setCreateCustomDate(manilaDateInputValue(90));
             setCreateError('');
             setCreateOpen(true);
           }}
@@ -343,7 +514,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
         </Button>
       </div>
 
-      <div className="p-6 space-y-4">
+      <div className="p-6 space-y-6">
         {isImpersonating && (
           <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
             <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
@@ -417,13 +588,13 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                           <StatusBadge item={item} />
                         </td>
                         <td className="px-4 py-3 text-xs text-(--rs-neutral-grey-600) whitespace-nowrap">
-                          {formatDateTime(item.createdAt)}
+                          {formatManilaDateTime(item.createdAt)}
                         </td>
                         <td className="px-4 py-3 text-xs text-(--rs-neutral-grey-600) whitespace-nowrap">
-                          {formatDateTime(item.lastUsedAt)}
+                          {formatManilaDateTime(item.lastUsedAt)}
                         </td>
                         <td className="px-4 py-3 text-xs text-(--rs-neutral-grey-600) whitespace-nowrap">
-                          {item.revokedAt ? `Revoked ${formatDateTime(item.revokedAt)}` : formatDateTime(item.expiresAt)}
+                          {item.revokedAt ? `Revoked ${formatManilaDateTime(item.revokedAt)}` : formatManilaDateTime(item.expiresAt)}
                         </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center justify-end gap-1">
@@ -433,7 +604,13 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                                 size="sm"
                                 variant="ghost"
                                 disabled={!canRotate}
-                                onClick={() => setPendingRotate(item)}
+                                onClick={() => {
+                                  setRotateMode('graceful');
+                                  setRotateExpiryPreset(90);
+                                  setRotateCustomDate(manilaDateInputValue(90));
+                                  setRotateError('');
+                                  setPendingRotate(item);
+                                }}
                                 className="h-7 px-2.5 text-(--rs-neutral-grey-600) hover:text-(--rs-neutral-grey-900)"
                               >
                                 <RefreshCw className="h-3.5 w-3.5 mr-1" />
@@ -463,6 +640,95 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
             </div>
           )
         )}
+
+        {/* Recent Activity scoped to current user's keys */}
+        {!isImpersonating && (
+          <div className="rounded-lg border border-(--rs-neutral-grey-200) overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50) px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-(--rs-primary-600)" />
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-700)">Recent Activity</h3>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Filter recent key activity"
+                  value={logsOutcome}
+                  onChange={(e) => { setLogsLoading(true); setLogsOutcome(e.target.value); }}
+                  className="rounded-lg border border-(--rs-neutral-grey-200) bg-white px-2.5 py-1 text-xs text-(--rs-neutral-grey-700) outline-none focus:border-(--rs-primary-400)"
+                >
+                  <option value="">All outcomes</option>
+                  <option value="allowed">Allowed</option>
+                  <option value="geo_blocked">Geo Blocked</option>
+                  <option value="scope_denied">Scope Denied</option>
+                  <option value="rate_limited">Rate Limited</option>
+                  <option value="revoked">Revoked</option>
+                  <option value="unauthorized">Unauthorized</option>
+                </select>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={logsLoading}
+                  onClick={() => void loadLogs()}
+                  className="h-7 px-2 text-xs"
+                >
+                  <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
+                </Button>
+              </div>
+            </div>
+
+            {logsLoading ? (
+              <div className="flex items-center gap-2 px-4 py-5 text-(--rs-neutral-grey-500)">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span className="text-xs">Loading recent activity…</span>
+              </div>
+            ) : logs.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs italic text-(--rs-neutral-grey-400)">
+                No API key activity recorded yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50)/60">
+                      <th className="px-4 py-2 text-left font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Time</th>
+                      <th className="px-4 py-2 text-left font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Key</th>
+                      <th className="px-4 py-2 text-left font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Request</th>
+                      <th className="px-4 py-2 text-left font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Outcome</th>
+                      <th className="px-4 py-2 text-left font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">IP / Location</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-(--rs-neutral-grey-100)">
+                    {logs.map((log) => (
+                      <tr key={log.id} className="hover:bg-(--rs-neutral-grey-50)/60">
+                        <td className="px-4 py-2.5 text-(--rs-neutral-grey-600) whitespace-nowrap">
+                          {formatManilaDateTime(log.createdAt)}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-(--rs-neutral-grey-800)">{log.keyLabel ?? 'Account Action'}</div>
+                          {log.keyPrefix && (
+                            <code className="text-[10px] text-(--rs-neutral-grey-500) font-mono">
+                              rsb_live_{log.keyPrefix}…
+                            </code>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-(--rs-neutral-grey-700)">
+                          {log.method} {log.route}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <OutcomeBadge outcome={log.outcome} status={log.status} />
+                        </td>
+                        <td className="px-4 py-2.5 text-(--rs-neutral-grey-600) whitespace-nowrap">
+                          {log.location ?? 'Unknown'}{log.ip ? ` · ${log.ip}` : ''}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Create Key Dialog */}
@@ -471,7 +737,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
           <DialogHeader>
             <DialogTitle>Create AI API Key</DialogTitle>
             <DialogDescription>
-              Give this key a label so you recognize which AI tool or device uses it. Keys expire automatically after 90 days.
+              Give this key a label and choose how long it stays active before expiring automatically.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreate} className="space-y-4">
@@ -496,6 +762,13 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                 className="w-full rounded-lg border border-(--rs-neutral-grey-200) px-3 py-2 text-sm text-(--rs-neutral-grey-900) outline-none transition-all focus:border-(--rs-primary-400) focus:ring-2 focus:ring-(--rs-primary-100)"
               />
             </div>
+            <ExpirySelector
+              idPrefix="create-key"
+              preset={createExpiryPreset}
+              customDate={createCustomDate}
+              onPresetChange={setCreateExpiryPreset}
+              onCustomDateChange={setCreateCustomDate}
+            />
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={creating}>
                 Cancel
@@ -510,6 +783,121 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rotate Key Dialog (Graceful vs Instant Roll) */}
+      <Dialog
+        open={pendingRotate !== null}
+        onOpenChange={(open) => {
+          if (!open && !mutating) {
+            setPendingRotate(null);
+            setRotateError('');
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Rotate API Key</DialogTitle>
+            <DialogDescription>
+              {pendingRotate
+                ? `Create a replacement key for "${pendingRotate.label}" (rsb_live_${pendingRotate.keyPrefix}...).`
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            {rotateError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {rotateError}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <span className="block text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">
+                Rotation Mode
+              </span>
+              <label
+                className={`flex items-start gap-2.5 rounded-lg border p-3 cursor-pointer transition-colors ${
+                  rotateMode === 'graceful'
+                    ? 'border-(--rs-primary-500) bg-(--rs-primary-50)/50'
+                    : 'border-(--rs-neutral-grey-200) hover:bg-(--rs-neutral-grey-50)'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="rotation-mode"
+                  value="graceful"
+                  checked={rotateMode === 'graceful'}
+                  onChange={() => setRotateMode('graceful')}
+                  className="mt-0.5 accent-(--rs-primary-600)"
+                />
+                <div className="text-xs">
+                  <div className="font-semibold text-(--rs-neutral-grey-900)">Graceful Rotate (24-hour overlap)</div>
+                  <p className="text-(--rs-neutral-grey-600) mt-0.5">
+                    Keeps the current key working for up to 24 hours so you can update bots without downtime.
+                  </p>
+                </div>
+              </label>
+              <label
+                className={`flex items-start gap-2.5 rounded-lg border p-3 cursor-pointer transition-colors ${
+                  rotateMode === 'instant'
+                    ? 'border-red-500 bg-red-50/60'
+                    : 'border-(--rs-neutral-grey-200) hover:bg-(--rs-neutral-grey-50)'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="rotation-mode"
+                  value="instant"
+                  checked={rotateMode === 'instant'}
+                  onChange={() => setRotateMode('instant')}
+                  className="mt-0.5 accent-red-600"
+                />
+                <div className="text-xs">
+                  <div className="font-semibold text-red-800">Instant Roll (compromised key)</div>
+                  <p className="text-red-700 mt-0.5">
+                    Creates a new key and revokes the old key immediately in the same database transaction.
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            <ExpirySelector
+              idPrefix="rotate-key"
+              preset={rotateExpiryPreset}
+              customDate={rotateCustomDate}
+              onPresetChange={setRotateExpiryPreset}
+              onCustomDateChange={setRotateCustomDate}
+            />
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setPendingRotate(null);
+                setRotateError('');
+              }}
+              disabled={mutating}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={mutating}
+              onClick={() => { void handleRotate(); }}
+              className={`gap-1.5 text-white ${
+                rotateMode === 'instant'
+                  ? 'bg-red-600 hover:bg-red-700'
+                  : 'bg-(--rs-primary-500) hover:bg-(--rs-primary-600)'
+              }`}
+            >
+              {mutating && <Loader2 className="h-4 w-4 animate-spin" />}
+              {rotateMode === 'instant' ? 'Instant Roll Key' : 'Rotate Key'}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -529,7 +917,11 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
                 <span>
                   This secret key will only be shown once. Copy and store it securely before closing this dialog.
-                  {revealed.rotated ? ' Your previous key remains valid for up to 24 hours so you can switch over smoothly.' : ''}
+                  {revealed.rotated
+                    ? revealed.rotationMode === 'instant'
+                      ? ' Your previous key was revoked immediately.'
+                      : ' Your previous key remains valid for up to 24 hours so you can switch over smoothly.'
+                    : ''}
                 </span>
               </div>
 
@@ -584,21 +976,6 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* Rotate Confirmation */}
-      <ConfirmDialog
-        open={pendingRotate !== null}
-        onOpenChange={(open) => { if (!open && !mutating) setPendingRotate(null); }}
-        loading={mutating}
-        title="Rotate this API key?"
-        description={
-          pendingRotate
-            ? `This creates a replacement key for "${pendingRotate.label}". The current key will keep working for up to 24 hours so you can update your AI tool without interruption.`
-            : ''
-        }
-        confirmLabel="Rotate Key"
-        onConfirm={() => { void handleRotate(); }}
-      />
 
       {/* Revoke Confirmation */}
       <ConfirmDialog

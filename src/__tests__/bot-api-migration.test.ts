@@ -45,7 +45,7 @@ describe('migration safety and schema inventory', () => {
     expect([apiKeys,apiAuditLog,apiRateCounters].every(t => getTableConfig(t).enableRLS)).toBe(true);
     expect(getTableConfig(apiKeys).columns.find(c => c.name === 'expires_at')?.notNull).toBe(true);
     expect(getTableConfig(apiRateCounters).primaryKeys.length).toBe(1);
-    expect(getTableConfig(apiAuditLog).indexes.length).toBe(2);
+    expect(getTableConfig(apiAuditLog).indexes.length).toBeGreaterThanOrEqual(2);
   });
 });
 

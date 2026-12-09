@@ -38,6 +38,17 @@ function mockUsersTable(afterRow: Record<string, unknown>) {
     if (table === 'work_item_assignees' || table === 'project_members') {
       return { delete: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ error: null }) })) };
     }
+    if (table === 'api_keys') {
+      const chain = {
+        update: vi.fn(() => chain),
+        eq: vi.fn(() => chain),
+        is: vi.fn(() => chain),
+        gt: vi.fn(() => chain),
+        contains: vi.fn(() => chain),
+        select: vi.fn().mockResolvedValue({ data: [], error: null }),
+      };
+      return chain;
+    }
     if (table !== 'users') throw new Error(`no mock for table ${table}`);
     return {
       select: vi.fn(() => {
@@ -122,6 +133,17 @@ describe('PATCH /api/admin/users — self-edit is role-only', () => {
           expect(val).toBe(99);
           return Promise.resolve({ error: null });
         }) })) };
+      }
+      if (table === 'api_keys') {
+        const chain = {
+          update: vi.fn(() => chain),
+          eq: vi.fn(() => chain),
+          is: vi.fn(() => chain),
+          gt: vi.fn(() => chain),
+          contains: vi.fn(() => chain),
+          select: vi.fn().mockResolvedValue({ data: [], error: null }),
+        };
+        return chain;
       }
       if (table !== 'users') throw new Error(`no mock for table ${table}`);
       return {
