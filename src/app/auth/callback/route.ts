@@ -1,6 +1,7 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { recordSessionEvent } from '@/lib/request-telemetry';
 
 export const runtime = 'nodejs';
 
@@ -47,12 +48,20 @@ export async function GET(request: NextRequest) {
   const admin = createAdminClient();
   const { data: existing } = await admin
     .from('users')
-    .select('id')
+    .select('id, is_active')
     .eq('email', email)
     .maybeSingle();
 
   if (!existing) {
     return NextResponse.redirect(new URL('/login?error=not_allowed', request.url));
+  }
+
+  if (Boolean((existing as { id: number; is_active?: number | boolean }).is_active)) {
+    await recordSessionEvent({
+      userId: (existing as { id: number }).id,
+      eventType: 'login',
+      headers: request.headers,
+    });
   }
 
   return response;

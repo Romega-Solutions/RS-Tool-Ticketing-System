@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { parseActivityUserId, auditUserFilter, formatRelativeTime, formatManilaDateTime } from '@/lib/activity';
+import {
+  parseActivityUserId,
+  parseActivityFilters,
+  auditUserFilter,
+  formatRelativeTime,
+  formatManilaDateTime,
+  toCommentExcerpt,
+} from '@/lib/activity';
 
 describe('parseActivityUserId', () => {
   it('treats missing/empty as the global feed (null)', () => {
@@ -58,5 +65,59 @@ describe('formatManilaDateTime', () => {
   });
   it('returns an empty string for a bad timestamp', () => {
     expect(formatManilaDateTime('')).toBe('');
+  });
+});
+
+describe('parseActivityFilters', () => {
+  it('parses valid filter parameters including PHT date bounds', () => {
+    const res = parseActivityFilters(new URLSearchParams({
+      userId: '5',
+      projectId: '12',
+      from: '2026-12-01',
+      to: '2026-12-09',
+      type: 'comment',
+      role: 'lead',
+      team: 'Technical',
+    }));
+    expect(res).toEqual({
+      ok: true,
+      filters: {
+        userId: 5,
+        projectId: 12,
+        from: '2026-12-01',
+        to: '2026-12-09',
+        fromIso: '2026-11-30T16:00:00.000Z',
+        toIso: '2026-12-09T15:59:59.999Z',
+        type: 'comment',
+        role: 'lead',
+        team: 'Technical',
+      },
+    });
+  });
+
+  it('rejects invalid parameters and inverted date ranges', () => {
+    expect(parseActivityFilters(new URLSearchParams({ userId: '0' }))).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ projectId: 'abc' }))).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ from: '2026-02-30' }))).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ from: '2026-12-10', to: '2026-12-01' }))).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ type: 'unknown' }))).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ role: 'superuser' }))).toMatchObject({ ok: false });
+  });
+});
+
+describe('toCommentExcerpt', () => {
+  it('strips HTML tags, decodes entities, and collapses whitespace', () => {
+    expect(toCommentExcerpt('<p>Hello &amp; <strong>welcome</strong>&nbsp;to &quot;RTS&quot;</p>'))
+      .toBe('Hello & welcome to "RTS"');
+  });
+
+  it('returns null when content is empty or only whitespace/tags', () => {
+    expect(toCommentExcerpt('<p>&nbsp; </p>')).toBeNull();
+    expect(toCommentExcerpt('')).toBeNull();
+  });
+
+  it('truncates long text with ellipsis', () => {
+    const out = toCommentExcerpt('<p>' + 'a'.repeat(50) + '</p>', 20);
+    expect(out).toBe('a'.repeat(19) + '…');
   });
 });

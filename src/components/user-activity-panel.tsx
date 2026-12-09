@@ -4,12 +4,24 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Loader2, CheckSquare, FileText, Clock, CalendarCheck, BellRing, ShieldCheck,
   Activity as ActivityIcon, Search, Users as UsersIcon, ChevronDown,
+  LogIn, LogOut, MessageSquare, Download, MapPin, Monitor, Smartphone, Tablet,
 } from 'lucide-react';
 import { roleLabel, type AppRole } from '@/lib/rbac';
-import { formatRelativeTime, formatManilaDateTime, type ActivityChange } from '@/lib/activity';
+import {
+  formatRelativeTime,
+  formatManilaDateTime,
+  type ActivityChange,
+  type ActivityType,
+} from '@/lib/activity';
+import { addDaysYmd, phtToday } from '@/lib/pht';
+import { downloadTextFile, exportDateSuffix, rowsToCsv } from '@/lib/export-utils';
+import {
+  formatBrowserOs,
+  formatDeviceLabel,
+  formatDeviceSummary,
+  type DeviceType,
+} from '@/lib/request-telemetry';
 import type { UserRow } from '@/components/user-management-table';
-
-type ActivityType = 'ticket' | 'report' | 'clock' | 'attendance' | 'ping' | 'admin';
 
 interface ActivityItem {
   id: string;
@@ -25,9 +37,47 @@ interface ActivityItem {
   changes?: ActivityChange[];
   workItem?: string | null;
   project?: string | null;
+  projectId?: number | null;
+  commentExcerpt?: string | null;
+  sessionEvent?: 'login' | 'logout';
+  location?: string | null;
+  deviceType?: DeviceType;
+  browser?: string | null;
+  os?: string | null;
 }
 
+interface ProjectOption {
+  id: number;
+  name: string;
+  identifier: string;
+}
+
+type DatePreset = 'all' | 'today' | '7d' | '30d' | 'month' | 'custom';
+
+const DATE_PRESETS: ReadonlyArray<{ value: DatePreset; label: string }> = [
+  { value: 'all', label: 'All recent' },
+  { value: 'today', label: 'Today' },
+  { value: '7d', label: 'Last 7 days' },
+  { value: '30d', label: 'Last 30 days' },
+  { value: 'month', label: 'This month' },
+  { value: 'custom', label: 'Custom dates' },
+];
+
+const TYPE_OPTIONS: ReadonlyArray<{ value: '' | ActivityType; label: string }> = [
+  { value: '', label: 'All activity' },
+  { value: 'session', label: 'Sign in / out' },
+  { value: 'comment', label: 'Comments' },
+  { value: 'ticket', label: 'Tasks' },
+  { value: 'report', label: 'Weekly reports' },
+  { value: 'clock', label: 'Clock in / out' },
+  { value: 'attendance', label: 'Attendance' },
+  { value: 'ping', label: 'Live pings' },
+  { value: 'admin', label: 'Admin actions' },
+];
+
 const TYPE_META: Record<ActivityType, { icon: typeof Clock; tint: string }> = {
+  session:    { icon: LogIn,         tint: 'bg-sky-50 text-sky-600' },
+  comment:    { icon: MessageSquare, tint: 'bg-indigo-50 text-indigo-600' },
   ticket:     { icon: CheckSquare,   tint: 'bg-(--rs-primary-50) text-(--rs-primary-600)' },
   report:     { icon: FileText,      tint: 'bg-amber-50 text-amber-600' },
   clock:      { icon: Clock,         tint: 'bg-emerald-50 text-emerald-600' },
@@ -35,6 +85,20 @@ const TYPE_META: Record<ActivityType, { icon: typeof Clock; tint: string }> = {
   ping:       { icon: BellRing,      tint: 'bg-rose-50 text-rose-600' },
   admin:      { icon: ShieldCheck,   tint: 'bg-(--rs-neutral-grey-100) text-(--rs-neutral-grey-700)' },
 };
+
+function presetRange(preset: Exclude<DatePreset, 'all' | 'custom'>): { from: string; to: string } {
+  const today = phtToday();
+  switch (preset) {
+    case 'today':
+      return { from: today, to: today };
+    case '7d':
+      return { from: addDaysYmd(today, -6), to: today };
+    case '30d':
+      return { from: addDaysYmd(today, -29), to: today };
+    case 'month':
+      return { from: `${today.slice(0, 8)}01`, to: today };
+  }
+}
 
 // "Duane Vargas changed a user's role (Admin → Intern)": the description
 // reads as a sentence after the actor's name.
@@ -48,15 +112,32 @@ function ChangeValue({ value }: { value: string | null }) {
     : <span className="break-words [overflow-wrap:anywhere]">{value}</span>;
 }
 
+function DeviceIcon({ deviceType }: { deviceType?: DeviceType }) {
+  if (deviceType === 'mobile') return <Smartphone className="h-3 w-3" aria-hidden />;
+  if (deviceType === 'tablet') return <Tablet className="h-3 w-3" aria-hidden />;
+  return <Monitor className="h-3 w-3" aria-hidden />;
+}
+
 function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUserId: number | null }) {
   const [open, setOpen] = useState(false);
-  const meta = TYPE_META[item.type];
+  const isLogout = item.type === 'session' && item.sessionEvent === 'logout';
+  const meta = isLogout
+    ? { icon: LogOut, tint: 'bg-slate-100 text-slate-600' }
+    : TYPE_META[item.type];
   const Icon = meta.icon;
   const detailsId = `activity-details-${item.id}`;
   // In one person's view, hide their own name on their own actions but name
   // whoever acted on them.
   const showActor = selectedUserId == null || item.userId !== selectedUserId;
-  const changes = item.changes ?? [];
+  const changes = item.type === 'comment' && item.commentExcerpt
+    ? (item.changes ?? []).filter((c) => c.field !== 'comment')
+    : (item.changes ?? []);
+  const deviceSummary = item.type === 'session'
+    ? formatDeviceSummary({ deviceType: item.deviceType, browser: item.browser, os: item.os })
+    : null;
+  const browserOs = item.type === 'session'
+    ? formatBrowserOs({ browser: item.browser, os: item.os })
+    : null;
 
   return (
     <li>
@@ -76,12 +157,37 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
               ? <><span className="font-semibold text-(--rs-neutral-grey-900)">{item.userName}</span> {afterName(item.description)}</>
               : item.description}
           </p>
-          {selectedUserId == null && (
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-(--rs-neutral-grey-400)">
-              <span className="rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">{roleLabel(item.role)}</span>
-              {item.team && <span className="rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">{item.team}</span>}
-            </div>
-          )}
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-(--rs-neutral-grey-400)">
+            {selectedUserId == null && (
+              <>
+                <span className="rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">
+                  {roleLabel(item.role)}
+                </span>
+                {item.team && (
+                  <span className="rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">
+                    {item.team}
+                  </span>
+                )}
+              </>
+            )}
+            {item.type === 'session' && item.location && (
+              <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 font-medium text-sky-700">
+                <MapPin className="h-3 w-3" aria-hidden />
+                {item.location}
+              </span>
+            )}
+            {item.type === 'session' && deviceSummary && (
+              <span className="inline-flex items-center gap-1 rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">
+                <DeviceIcon deviceType={item.deviceType} />
+                {deviceSummary}
+              </span>
+            )}
+            {item.type === 'comment' && item.project && (
+              <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-700">
+                {item.project}
+              </span>
+            )}
+          </div>
         </div>
         <span className="shrink-0 text-xs text-(--rs-neutral-grey-400) tabular-nums" title={formatManilaDateTime(item.at)}>
           {formatRelativeTime(item.at)}
@@ -93,6 +199,30 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
           <dl className="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1">
             <dt className="text-(--rs-neutral-grey-500)">Actor</dt>
             <dd>{item.userName}</dd>
+            {item.type === 'session' && (
+              <>
+                <dt className="text-(--rs-neutral-grey-500)">Event</dt>
+                <dd>{item.sessionEvent === 'logout' ? 'Signed out' : 'Signed in'}</dd>
+                {item.location && (
+                  <>
+                    <dt className="text-(--rs-neutral-grey-500)">Location</dt>
+                    <dd>{item.location}</dd>
+                  </>
+                )}
+                {item.deviceType && (
+                  <>
+                    <dt className="text-(--rs-neutral-grey-500)">Device</dt>
+                    <dd>{[formatDeviceLabel(item.deviceType), item.os].filter(Boolean).join(' · ')}</dd>
+                  </>
+                )}
+                {item.browser && (
+                  <>
+                    <dt className="text-(--rs-neutral-grey-500)">Browser</dt>
+                    <dd>{browserOs ?? item.browser}</dd>
+                  </>
+                )}
+              </>
+            )}
             {item.targetUserId != null && (
               <>
                 <dt className="text-(--rs-neutral-grey-500)">Target user</dt>
@@ -109,6 +239,12 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
               <>
                 <dt className="text-(--rs-neutral-grey-500)">Project</dt>
                 <dd className="break-words">{item.project}</dd>
+              </>
+            )}
+            {item.type === 'comment' && item.commentExcerpt && (
+              <>
+                <dt className="text-(--rs-neutral-grey-500)">Comment</dt>
+                <dd className="break-words [overflow-wrap:anywhere]">{item.commentExcerpt}</dd>
               </>
             )}
             <dt className="text-(--rs-neutral-grey-500)">When</dt>
@@ -137,6 +273,19 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
   );
 }
 
+function summarizeChangesForCsv(item: ActivityItem): string {
+  if (item.type === 'comment' && item.commentExcerpt) return item.commentExcerpt;
+  const changes = item.changes ?? [];
+  if (changes.length === 0) return '';
+  return changes
+    .map((c) => {
+      if (c.hidden) return `${c.label}: ${c.hidden === 'private' ? 'changed (private)' : 'changed'}`;
+      if (c.value !== undefined) return `${c.label}: ${c.value ?? ''}`;
+      return `${c.label}: ${c.from ?? '—'} -> ${c.to ?? '—'}`;
+    })
+    .join('; ');
+}
+
 export function UserActivityPanel({ users }: { users: UserRow[] }) {
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null); // null = Everyone
   const [query, setQuery] = useState('');
@@ -145,25 +294,71 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
   const [items, setItems]     = useState<ActivityItem[]>([]);
   const [roles, setRoles]     = useState<AppRole[]>([]);
   const [teams, setTeams]     = useState<string[]>([]);
+  const [projects, setProjects] = useState<ProjectOption[]>([]);
+
+  const [datePreset, setDatePreset] = useState<DatePreset>('all');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'' | ActivityType>('');
+  const [projectFilter, setProjectFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
   const [teamFilter, setTeamFilter] = useState('');
 
+  const handlePresetChange = (next: DatePreset) => {
+    setDatePreset(next);
+    if (next === 'all') {
+      setFromDate('');
+      setToDate('');
+    } else if (next !== 'custom') {
+      const range = presetRange(next);
+      setFromDate(range.from);
+      setToDate(range.to);
+    }
+  };
+
+  const invalidDateRange = Boolean(fromDate && toDate && fromDate > toDate);
+  const isLoading = !invalidDateRange && loading;
+  const displayError = invalidDateRange ? 'Start date must be on or before end date.' : error;
+  const displayItems = invalidDateRange ? [] : items;
+
   useEffect(() => {
+    if (invalidDateRange) return;
+
     let cancelled = false;
-    const url = selectedUserId == null
-      ? '/api/admin/activity'
-      : `/api/admin/activity?userId=${selectedUserId}`;
+    const params = new URLSearchParams();
+    if (selectedUserId != null) params.set('userId', String(selectedUserId));
+    if (fromDate) params.set('from', fromDate);
+    if (toDate) params.set('to', toDate);
+    if (typeFilter) params.set('type', typeFilter);
+    if (projectFilter) params.set('projectId', projectFilter);
+    if (selectedUserId == null && roleFilter) params.set('role', roleFilter);
+    if (selectedUserId == null && teamFilter) params.set('team', teamFilter);
+
+    const qs = params.toString();
+    const url = qs ? `/api/admin/activity?${qs}` : '/api/admin/activity';
+
     const load = async () => {
       setLoading(true);
       setError('');
       try {
         const r = await fetch(url);
-        const d = (await r.json()) as { activities?: ActivityItem[]; roles?: AppRole[]; teams?: string[]; error?: string };
+        const d = (await r.json()) as {
+          activities?: ActivityItem[];
+          roles?: AppRole[];
+          teams?: string[];
+          projects?: ProjectOption[];
+          error?: string;
+        };
         if (cancelled) return;
-        if (d.error) { setError(d.error); setItems([]); return; }
+        if (!r.ok || d.error) {
+          setError(d.error ?? 'Failed to load activity.');
+          setItems([]);
+          return;
+        }
         setItems(d.activities ?? []);
         setRoles((d.roles ?? []) as AppRole[]);
         setTeams((d.teams ?? []) as string[]);
+        setProjects(d.projects ?? []);
       } catch {
         if (!cancelled) setError('Failed to load activity.');
       } finally {
@@ -172,7 +367,7 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
     };
     void load();
     return () => { cancelled = true; };
-  }, [selectedUserId]);
+  }, [selectedUserId, fromDate, toDate, typeFilter, projectFilter, roleFilter, teamFilter, invalidDateRange]);
 
   const roster = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -181,14 +376,48 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [users, query]);
 
-  const filtered = useMemo(
-    () => items.filter(a =>
-      (selectedUserId != null || !roleFilter || a.role === roleFilter) &&
-      (selectedUserId != null || !teamFilter || a.team === teamFilter)),
-    [items, roleFilter, teamFilter, selectedUserId],
+  const selectedUser = selectedUserId == null ? null : users.find(u => u.id === selectedUserId) ?? null;
+  const hasFilters = Boolean(
+    datePreset !== 'all' ||
+    fromDate ||
+    toDate ||
+    typeFilter ||
+    projectFilter ||
+    (selectedUserId == null && (roleFilter || teamFilter)),
   );
 
-  const selectedUser = selectedUserId == null ? null : users.find(u => u.id === selectedUserId) ?? null;
+  const clearFilters = () => {
+    setDatePreset('all');
+    setFromDate('');
+    setToDate('');
+    setTypeFilter('');
+    setProjectFilter('');
+    setRoleFilter('');
+    setTeamFilter('');
+  };
+
+  const handleExportCsv = () => {
+    if (displayItems.length === 0) return;
+    const rows = displayItems.map((a) => ({
+      when_pht: formatManilaDateTime(a.at),
+      actor: a.userName,
+      role: roleLabel(a.role),
+      team: a.team ?? '',
+      category: a.type,
+      description: a.description,
+      project: a.project ?? '',
+      work_item: a.workItem ?? '',
+      location: a.location ?? '',
+      device: a.type === 'session' ? formatDeviceLabel(a.deviceType) : '',
+      browser: a.browser ?? '',
+      os: a.os ?? '',
+      target_user: a.targetUserName ?? '',
+      details: summarizeChangesForCsv(a),
+    }));
+    const csv = rowsToCsv(rows);
+    downloadTextFile(csv, `rs-portal-activity-${exportDateSuffix()}.csv`, 'text/csv');
+  };
+
   const selectCls = 'rounded-md border border-(--rs-neutral-grey-200) bg-white px-2.5 py-1.5 text-sm text-(--rs-neutral-grey-700) focus:outline-none focus:border-(--rs-primary-500) focus:ring-2 focus:ring-(--rs-primary-100)';
 
   function rosterButton(id: number | null, label: string, sub?: string) {
@@ -251,7 +480,7 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
 
       {/* Timeline */}
       <section className="space-y-4 min-w-0">
-        {selectedUser ? (
+        {selectedUser && (
           <div className="flex items-center gap-2">
             <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-(--rs-primary-50) text-(--rs-primary-600)">
               <UsersIcon className="h-4 w-4" />
@@ -262,45 +491,133 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
                 {[roleLabel(selectedUser.role as AppRole), selectedUser.team].filter(Boolean).join(' · ')}
               </p>
             </div>
-            {!loading && !error && (
-              <span className="ml-auto text-xs text-(--rs-neutral-grey-400)">{filtered.length} events</span>
-            )}
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-400)">Filter</label>
-            <select aria-label="Filter by role" value={roleFilter} onChange={e => setRoleFilter(e.target.value)} className={selectCls}>
-              <option value="">All roles</option>
-              {roles.map(r => <option key={r} value={r}>{roleLabel(r)}</option>)}
-            </select>
-            <select aria-label="Filter by team" value={teamFilter} onChange={e => setTeamFilter(e.target.value)} className={selectCls}>
-              <option value="">All teams</option>
-              {teams.map(t => <option key={t} value={t}>{t}</option>)}
-            </select>
-            {(roleFilter || teamFilter) && (
-              <button type="button" onClick={() => { setRoleFilter(''); setTeamFilter(''); }}
-                className="text-xs text-(--rs-primary-600) hover:underline">Clear</button>
-            )}
-            {!loading && !error && (
-              <span className="ml-auto text-xs text-(--rs-neutral-grey-400)">{filtered.length} of {items.length} events</span>
-            )}
           </div>
         )}
 
-        {loading ? (
+        {/* Persistent filter bar across Everyone and individual user views */}
+        <div className="rounded-xl border border-(--rs-neutral-grey-200) bg-white p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by date preset"
+              value={datePreset}
+              onChange={e => handlePresetChange(e.target.value as DatePreset)}
+              className={selectCls}
+            >
+              {DATE_PRESETS.map(p => (
+                <option key={p.value} value={p.value}>{p.label}</option>
+              ))}
+            </select>
+
+            {(datePreset === 'custom' || fromDate || toDate) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="date"
+                  aria-label="From date"
+                  value={fromDate}
+                  onChange={e => { setDatePreset('custom'); setFromDate(e.target.value); }}
+                  className={selectCls}
+                />
+                <span className="text-xs text-(--rs-neutral-grey-400)">to</span>
+                <input
+                  type="date"
+                  aria-label="To date"
+                  value={toDate}
+                  onChange={e => { setDatePreset('custom'); setToDate(e.target.value); }}
+                  className={selectCls}
+                />
+              </div>
+            )}
+
+            <select
+              aria-label="Filter by category"
+              value={typeFilter}
+              onChange={e => setTypeFilter(e.target.value as '' | ActivityType)}
+              className={selectCls}
+            >
+              {TYPE_OPTIONS.map(t => (
+                <option key={t.value || 'all'} value={t.value}>{t.label}</option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by project"
+              value={projectFilter}
+              onChange={e => setProjectFilter(e.target.value)}
+              className={selectCls}
+            >
+              <option value="">All projects</option>
+              {projects.map(p => (
+                <option key={p.id} value={String(p.id)}>
+                  {p.identifier ? `${p.identifier} · ${p.name}` : p.name}
+                </option>
+              ))}
+            </select>
+
+            {selectedUserId == null && (
+              <>
+                <select
+                  aria-label="Filter by role"
+                  value={roleFilter}
+                  onChange={e => setRoleFilter(e.target.value)}
+                  className={selectCls}
+                >
+                  <option value="">All roles</option>
+                  {roles.map(r => <option key={r} value={r}>{roleLabel(r)}</option>)}
+                </select>
+                <select
+                  aria-label="Filter by team"
+                  value={teamFilter}
+                  onChange={e => setTeamFilter(e.target.value)}
+                  className={selectCls}
+                >
+                  <option value="">All teams</option>
+                  {teams.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </>
+            )}
+
+            {hasFilters && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="text-xs font-medium text-(--rs-primary-600) hover:underline px-1.5 py-1"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-(--rs-neutral-grey-100) pt-2">
+            <span className="text-xs text-(--rs-neutral-grey-500)">
+              {isLoading ? 'Loading events…' : displayError ? '—' : `Showing ${displayItems.length} event${displayItems.length === 1 ? '' : 's'}`}
+              {!isLoading && !displayError && fromDate && toDate ? ` (${fromDate} to ${toDate})` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={isLoading || displayItems.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-md border border-(--rs-neutral-grey-200) bg-white px-2.5 py-1 text-xs font-medium text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50) disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden />
+              Export CSV
+            </button>
+          </div>
+        </div>
+
+        {isLoading ? (
           <div className="flex items-center gap-2 py-8 text-(--rs-neutral-grey-500)">
             <Loader2 className="w-4 h-4 animate-spin" /><span className="text-sm">Loading activity…</span>
           </div>
-        ) : error ? (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
-        ) : filtered.length === 0 ? (
+        ) : displayError ? (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{displayError}</div>
+        ) : displayItems.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-(--rs-neutral-grey-200) py-12 text-(--rs-neutral-grey-400)">
             <ActivityIcon className="w-6 h-6" />
-            <p className="text-sm">{items.length === 0 ? 'No recent activity.' : 'No activity matches this view.'}</p>
+            <p className="text-sm">{hasFilters ? 'No activity matches these filters.' : 'No recent activity.'}</p>
           </div>
         ) : (
           <ul className="rounded-xl border border-(--rs-neutral-grey-200) bg-white divide-y divide-(--rs-neutral-grey-100)">
-            {filtered.map(a => <ActivityRow key={a.id} item={a} selectedUserId={selectedUserId} />)}
+            {displayItems.map(a => <ActivityRow key={a.id} item={a} selectedUserId={selectedUserId} />)}
           </ul>
         )}
       </section>

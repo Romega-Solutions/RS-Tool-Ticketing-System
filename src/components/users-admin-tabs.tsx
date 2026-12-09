@@ -4,12 +4,14 @@ import { useState } from 'react';
 import { UserManagementTable, type UserRow } from '@/components/user-management-table';
 import { UserActivityPanel } from '@/components/user-activity-panel';
 import { ToolAccessMatrix } from '@/components/tool-access-matrix';
+import { ToolUtilizationPanel } from '@/components/tool-utilization-panel';
 import { AdminApiKeysPanel } from '@/components/admin-api-keys-panel';
 
 const TABS = [
   ['manage', 'Users'],
   ['tool-access', 'Tool Access'],
   ['activity', 'Activity'],
+  ['tool-usage', 'Tool Usage'],
   ['api-keys', 'API Keys'],
 ] as const;
 
@@ -50,6 +52,7 @@ export function UsersAdminTabs({ initialUsers, currentUserId }: { initialUsers: 
       )}
       {tab === 'tool-access' && <ToolAccessMatrix initialUsers={users} currentUserId={currentUserId} />}
       {tab === 'activity' && <UserActivityPanel users={users} />}
+      {tab === 'tool-usage' && <ToolUtilizationPanel />}
       {tab === 'api-keys' && (
         <AdminApiKeysPanel
           users={users}
