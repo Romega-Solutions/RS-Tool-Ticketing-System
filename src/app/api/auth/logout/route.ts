@@ -3,10 +3,11 @@ import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { cookies } from 'next/headers';
 import { getSession, VIEW_AS_COOKIE } from '@/lib/session';
+import { recordSessionEvent } from '@/lib/request-telemetry';
 
 export const runtime = 'nodejs';
 
-export async function POST() {
+export async function POST(req: Request) {
   try {
     const supabase = await createClient();
     const session = await getSession();
@@ -37,6 +38,12 @@ export async function POST() {
           { status: 409 }
         );
       }
+
+      await recordSessionEvent({
+        userId: session.impersonatedBy ?? session.id,
+        eventType: 'logout',
+        headers: req.headers,
+      });
     }
 
     await supabase.auth.signOut();

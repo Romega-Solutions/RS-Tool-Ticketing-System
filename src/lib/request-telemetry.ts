@@ -1,0 +1,245 @@
+import { createAdminClient } from '@/lib/supabase/admin';
+
+export type DeviceType = 'desktop' | 'mobile' | 'tablet' | 'unknown';
+export type SessionEventType = 'login' | 'logout';
+
+export interface GeoTelemetry {
+  ip: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+}
+
+export interface ClientTelemetry {
+  deviceType: DeviceType;
+  browser: string | null;
+  os: string | null;
+}
+
+function cleanHeaderValue(raw: string | null | undefined, maxLen: number): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLen);
+}
+
+function decodeHeaderComponent(raw: string | null | undefined, maxLen: number): string | null {
+  const cleaned = cleanHeaderValue(raw, maxLen * 2);
+  if (!cleaned) return null;
+  try {
+    const decoded = decodeURIComponent(cleaned).trim();
+    return decoded ? decoded.slice(0, maxLen) : null;
+  } catch {
+    return cleaned.slice(0, maxLen);
+  }
+}
+
+function extractClientIp(headers: Headers): string | null {
+  const fwd = headers.get('x-forwarded-for');
+  const first = fwd ? fwd.split(',')[0]?.trim() : null;
+  const candidate = first || headers.get('x-real-ip')?.trim() || headers.get('x-vercel-forwarded-for')?.trim() || null;
+  if (!candidate || candidate.toLowerCase() === 'unknown') return null;
+  return candidate.slice(0, 64);
+}
+
+export function extractGeoFromHeaders(headers: Headers): GeoTelemetry {
+  const rawCountry = cleanHeaderValue(headers.get('x-vercel-ip-country'), 16)
+    ?? cleanHeaderValue(headers.get('cf-ipcountry'), 16);
+  const upperCountry = rawCountry ? rawCountry.toUpperCase() : null;
+  const country = upperCountry && upperCountry !== 'XX' && upperCountry !== 'T1' ? upperCountry : null;
+
+  const region = decodeHeaderComponent(headers.get('x-vercel-ip-country-region'), 64);
+  const city = decodeHeaderComponent(headers.get('x-vercel-ip-city'), 128);
+  const ip = extractClientIp(headers);
+
+  return { ip, country, region, city };
+}
+
+function parseSecChPlatform(raw: string | null): string | null {
+  const cleaned = cleanHeaderValue(raw, 64)?.replace(/^"+|"+$/g, '').trim();
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'unknown') return null;
+  if (lower === 'macos') return 'macOS';
+  if (lower === 'windows') return 'Windows';
+  if (lower === 'android') return 'Android';
+  if (lower === 'ios') return 'iOS';
+  if (lower === 'chrome os' || lower === 'chromeos') return 'ChromeOS';
+  if (lower === 'linux') return 'Linux';
+  return cleaned;
+}
+
+function parseOsFromUa(ua: string): string | null {
+  if (!ua) return null;
+  if (/ipad/i.test(ua)) return 'iPadOS';
+  if (/iphone|ipod/i.test(ua)) return 'iOS';
+  if (/android/i.test(ua)) return 'Android';
+  if (/cros/i.test(ua)) return 'ChromeOS';
+  if (/windows nt/i.test(ua)) return 'Windows';
+  if (/mac os x|macintosh/i.test(ua)) return 'macOS';
+  if (/linux/i.test(ua)) return 'Linux';
+  return null;
+}
+
+function parseBrowserFromSecChUa(raw: string | null): string | null {
+  if (!raw) return null;
+  const entries: Array<{ brand: string; version: string | null }> = [];
+  const pattern = /"([^"]+)"\s*;\s*v="([^"]+)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(raw)) !== null) {
+    const brand = match[1]?.trim() ?? '';
+    const version = match[2]?.trim() ?? '';
+    if (!brand || /not.*brand/i.test(brand)) continue;
+    entries.push({ brand, version: version ? version.split('.')[0] || null : null });
+  }
+  if (entries.length === 0) return null;
+
+  const preferred: Array<[RegExp, string]> = [
+    [/microsoft edge/i, 'Edge'],
+    [/opera/i, 'Opera'],
+    [/samsung internet/i, 'Samsung Internet'],
+    [/brave/i, 'Brave'],
+    [/google chrome/i, 'Chrome'],
+    [/firefox/i, 'Firefox'],
+    [/safari/i, 'Safari'],
+  ];
+
+  for (const [re, label] of preferred) {
+    const found = entries.find((e) => re.test(e.brand));
+    if (found) return found.version ? `${label} ${found.version}` : label;
+  }
+
+  const nonGeneric = entries.find((e) => !/^chromium$/i.test(e.brand));
+  if (nonGeneric) return nonGeneric.version ? `${nonGeneric.brand} ${nonGeneric.version}` : nonGeneric.brand;
+
+  const chromium = entries.find((e) => /^chromium$/i.test(e.brand));
+  if (chromium) return chromium.version ? `Chromium ${chromium.version}` : 'Chromium';
+  return null;
+}
+
+function parseBrowserFromUa(ua: string): string | null {
+  if (!ua) return null;
+  const rules: Array<[RegExp, string]> = [
+    [/Edg(?:A|iOS)?\/(\d+)/i, 'Edge'],
+    [/(?:OPR|Opera)\/(\d+)/i, 'Opera'],
+    [/SamsungBrowser\/(\d+)/i, 'Samsung Internet'],
+    [/(?:Firefox|FxiOS)\/(\d+)/i, 'Firefox'],
+    [/(?:Chrome|CriOS)\/(\d+)/i, 'Chrome'],
+    [/Version\/(\d+)(?:\.\d+)*\s+.*Safari\//i, 'Safari'],
+  ];
+  for (const [re, label] of rules) {
+    const m = re.exec(ua);
+    if (m?.[1]) return `${label} ${m[1]}`;
+  }
+  if (/Safari\//i.test(ua) && !/Chrome|CriOS|Chromium/i.test(ua)) return 'Safari';
+  return null;
+}
+
+export function parseClientTelemetry(headers: Headers): ClientTelemetry {
+  const ua = headers.get('user-agent') ?? '';
+  const chMobile = headers.get('sec-ch-ua-mobile')?.trim() ?? '';
+  const chPlatform = headers.get('sec-ch-ua-platform');
+  const chUa = headers.get('sec-ch-ua');
+
+  let deviceType: DeviceType = 'unknown';
+  if (/ipad|tablet|playbook|silk\//i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua))) {
+    deviceType = 'tablet';
+  } else if (chMobile === '?1' || /iphone|ipod|mobile|windows phone|iemobile|opera mini/i.test(ua)) {
+    deviceType = 'mobile';
+  } else if (chMobile === '?0' || /windows nt|macintosh|mac os x|linux x86_64|x11|cros/i.test(ua)) {
+    deviceType = 'desktop';
+  }
+
+  const os = parseSecChPlatform(chPlatform) ?? parseOsFromUa(ua);
+  const browser = parseBrowserFromSecChUa(chUa) ?? parseBrowserFromUa(ua);
+
+  return { deviceType, browser, os };
+}
+
+export function formatGeoLocation(geo: {
+  city?: string | null;
+  region?: string | null;
+  country?: string | null;
+}): string | null {
+  const parts: string[] = [];
+  const city = geo.city?.trim() || null;
+  const regionRaw = geo.region?.trim() || null;
+  const region = regionRaw && !/^\d+$/.test(regionRaw) ? regionRaw : null;
+  const country = geo.country?.trim() || null;
+
+  if (city) parts.push(city);
+  if (region && region !== city) parts.push(region);
+  if (country) parts.push(country);
+
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+export function formatDeviceLabel(deviceType: DeviceType | string | null | undefined): string {
+  switch (deviceType) {
+    case 'desktop': return 'Desktop';
+    case 'mobile': return 'Mobile';
+    case 'tablet': return 'Tablet';
+    default: return 'Unknown';
+  }
+}
+
+export function formatBrowserOs(client: { browser?: string | null; os?: string | null }): string | null {
+  const parts = [client.browser?.trim(), client.os?.trim()].filter((v): v is string => !!v);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+export function formatDeviceSummary(client: {
+  deviceType?: DeviceType | string | null;
+  browser?: string | null;
+  os?: string | null;
+}): string | null {
+  const browserOs = formatBrowserOs(client);
+  const deviceLabel = client.deviceType && client.deviceType !== 'unknown'
+    ? formatDeviceLabel(client.deviceType)
+    : null;
+  if (browserOs && deviceLabel) return `${browserOs} (${deviceLabel})`;
+  return browserOs ?? deviceLabel ?? null;
+}
+
+export async function recordSessionEvent(opts: {
+  userId: number;
+  eventType: SessionEventType;
+  headers: Headers;
+  dedupeWindowMs?: number;
+}): Promise<void> {
+  try {
+    const admin = createAdminClient();
+    if (opts.dedupeWindowMs && opts.dedupeWindowMs > 0) {
+      const sinceIso = new Date(Date.now() - opts.dedupeWindowMs).toISOString();
+      const { data: recent, error: lookupErr } = await admin
+        .from('user_session_events')
+        .select('id')
+        .eq('user_id', opts.userId)
+        .eq('event_type', opts.eventType)
+        .gte('created_at', sinceIso)
+        .limit(1);
+      if (lookupErr) {
+        console.error('[telemetry] session lookup failed:', lookupErr.message);
+        return;
+      }
+      if ((recent ?? []).length > 0) return;
+    }
+
+    const geo = extractGeoFromHeaders(opts.headers);
+    const client = parseClientTelemetry(opts.headers);
+    const { error } = await admin.from('user_session_events').insert({
+      user_id: opts.userId,
+      event_type: opts.eventType,
+      ip: geo.ip,
+      country: geo.country,
+      region: geo.region,
+      city: geo.city,
+      device_type: client.deviceType,
+      browser: client.browser,
+      os: client.os,
+    });
+    if (error) console.error('[telemetry] session insert failed:', error.message);
+  } catch (err) {
+    console.error('[telemetry] session insert threw:', err);
+  }
+}

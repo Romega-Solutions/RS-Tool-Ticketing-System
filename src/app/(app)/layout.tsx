@@ -13,6 +13,7 @@ import { NotificationBell } from "@/components/notification-bell.client";
 import { TopbarHeader } from "@/components/topbar-header";
 import { FloatingGuide } from "@/components/guide/floating-guide.client";
 import { NavProgress } from "@/components/nav-progress.client";
+import { ToolUsageTracker } from "@/components/tool-usage-tracker.client";
 import { redirect } from "next/navigation";
 import { headers } from "next/headers";
 import ViewTab from "@/components/view-tab";
@@ -104,6 +105,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
       
       <div className="flex h-screen bg-(--rs-primary-50) overflow-hidden text-(--rs-neutral-grey-900)">
         <NavProgress />
+        {!isView && <ToolUsageTracker />}
         <AppSidebar role={session.role} userName={session.name} team={session.team} toolAccess={session.toolAccess} photoUrl={myPhotoUrl} showTimeApprovals={showTimeApprovals} />
         <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden w-full">
           <TopbarHeader

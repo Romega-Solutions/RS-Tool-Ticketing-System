@@ -70,6 +70,12 @@ function LoginContent() {
       const supabase = createClient();
       const { error } = await supabase.auth.signInWithPassword({ email: devEmail, password: devPassword });
       if (error) { pushError(error.message); setDevSigningIn(false); return; }
+      await fetch('/api/telemetry/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventType: 'login' }),
+        keepalive: true,
+      }).catch(() => {});
       window.location.href = '/dashboard';
     } catch {
       pushError('An error occurred. Please try again.');

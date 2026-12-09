@@ -11,7 +11,7 @@ type Chain = Record<string, ReturnType<typeof vi.fn>> & { then: unknown };
 // Chainable postgrest double: filters are recorded, not applied.
 function chainable(result: { data: unknown; error?: unknown }): Chain {
   const obj: Record<string, unknown> = {};
-  for (const m of ['select', 'eq', 'in', 'not', 'is', 'or', 'order', 'limit', 'neq', 'maybeSingle', 'upsert', 'delete', 'insert']) {
+  for (const m of ['select', 'eq', 'in', 'not', 'is', 'or', 'gte', 'lte', 'order', 'limit', 'neq', 'maybeSingle', 'upsert', 'delete', 'insert']) {
     obj[m] = vi.fn(() => obj);
   }
   obj.then = (resolve: (v: typeof result) => void) => resolve(result);
@@ -94,12 +94,16 @@ describe('GET /api/admin/activity — work item entries', () => {
     const item = { id: 191, sequence_id: 12, name: 'Fix login', projects: { name: 'Website', identifier: 'WEB' } };
     const chains = mockDb({
       users: { data: [{ id: 1, name: 'Admin', role: 'admin', team: null }, { id: 7, name: 'Jane Cruz', role: 'ic', team: 'Eng' }] },
+      projects: { data: [{ id: 10, name: 'Website', identifier: 'WEB' }] },
       work_item_activity: { data: [
         { id: 1, actor_id: 1, action: 'state_changed', work_item_id: 191, from_value: '1', to_value: '2', created_at: '2026-10-19T17:05:54Z', work_items: item },
         { id: 2, actor_id: 1, action: 'assigned', work_item_id: 191, from_value: null, to_value: '7', created_at: '2026-10-19T17:04:00Z', work_items: [item] },
         { id: 3, actor_id: 1, action: 'state_changed', work_item_id: 191, from_value: '2', to_value: '1', created_at: '2026-10-19T17:03:00Z', work_items: item },
       ] },
       project_states: { data: [{ id: 1, name: 'In Progress' }, { id: 2, name: 'Done' }] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: [] },
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
@@ -133,7 +137,11 @@ describe('GET /api/admin/activity — audit entries', () => {
         { id: 1, name: 'Admin', role: 'admin', team: null },
         { id: 9, name: 'Jane Cruz', role: 'ic', team: 'Eng' },
       ] },
+      projects: { data: [] },
       work_item_activity: { data: [] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: [] },
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
@@ -207,5 +215,148 @@ describe('work item label routes store the label name in the activity row', () =
     const res = await DELETE(new Request('http://localhost/x?labelId=3', { method: 'DELETE' }), ctx);
     expect(res.status).toBe(200);
     expect(logActivity).toHaveBeenCalledWith(191, 1, 'edited', 'label', '-3');
+  });
+});
+
+describe('GET /api/admin/activity — sessions, comments, and filters', () => {
+  beforeEach(() => { vi.resetModules(); vi.restoreAllMocks(); });
+
+  it('includes session telemetry without leaking IP and surfaces sanitized task & project comments', async () => {
+    mockCommon();
+    const chains = mockDb({
+      users: { data: [
+        { id: 1, name: 'Admin', role: 'admin', team: 'Management' },
+        { id: 7, name: 'Jane Cruz', role: 'lead', team: 'Technical' },
+      ] },
+      projects: { data: [{ id: 3, name: 'RS Portal', identifier: 'RTS' }] },
+      work_item_activity: { data: [] },
+      work_item_comments: { data: [
+        {
+          id: 11,
+          author_id: 7,
+          body: '<p>Shipped <strong>API</strong> &amp; tests</p>',
+          created_at: '2026-12-09T09:00:00Z',
+          work_items: { id: 50, project_id: 3, sequence_id: 14, name: 'API Keys UI', projects: { id: 3, name: 'RS Portal', identifier: 'RTS' } },
+        },
+      ] },
+      project_comments: { data: [
+        {
+          id: 22,
+          project_id: 3,
+          author_id: 1,
+          body: '<p>Ready for QA</p>',
+          created_at: '2026-12-09T08:30:00Z',
+          projects: { id: 3, name: 'RS Portal', identifier: 'RTS' },
+        },
+      ] },
+      user_session_events: { data: [
+        {
+          id: 33,
+          user_id: 7,
+          event_type: 'login',
+          ip: '203.0.113.99',
+          country: 'PH',
+          region: '00',
+          city: 'Manila',
+          device_type: 'desktop',
+          browser: 'Chrome 131',
+          os: 'macOS',
+          created_at: '2026-12-09T08:00:00Z',
+        },
+      ] },
+      weekly_reports: { data: [] },
+      timesheets: { data: [] },
+      attendance: { data: [] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+    const res = await GET(new Request('http://localhost/api/admin/activity'));
+    expect(res.status).toBe(200);
+    const body = await res.json() as { activities: Record<string, unknown>[]; projects: unknown[] };
+
+    expect(chains.work_item_activity.neq).toHaveBeenCalledWith('action', 'commented');
+    expect(chains.work_item_comments.is).toHaveBeenCalledWith('deleted_at', null);
+    expect(body.projects).toEqual([{ id: 3, name: 'RS Portal', identifier: 'RTS' }]);
+
+    const sess = body.activities.find(a => a.id === 'sess-33');
+    expect(sess).toMatchObject({
+      type: 'session',
+      sessionEvent: 'login',
+      description: 'Signed in',
+      location: 'Manila, PH',
+      deviceType: 'desktop',
+      browser: 'Chrome 131',
+      os: 'macOS',
+    });
+    expect(JSON.stringify(body)).not.toContain('203.0.113.99');
+
+    const wic = body.activities.find(a => a.id === 'wic-11');
+    expect(wic).toMatchObject({
+      type: 'comment',
+      project: 'RS Portal',
+      projectId: 3,
+      commentExcerpt: 'Shipped API & tests',
+    });
+
+    const pc = body.activities.find(a => a.id === 'pc-22');
+    expect(pc).toMatchObject({
+      type: 'comment',
+      description: 'Commented on project RS Portal',
+      project: 'RS Portal',
+      projectId: 3,
+      commentExcerpt: 'Ready for QA',
+    });
+  });
+
+  it('filters by date range, type, projectId, role, and team, and returns 400 on invalid filters', async () => {
+    mockCommon();
+    mockDb({
+      users: { data: [
+        { id: 1, name: 'Admin', role: 'admin', team: 'Management' },
+        { id: 7, name: 'Jane Cruz', role: 'lead', team: 'Technical' },
+      ] },
+      projects: { data: [{ id: 3, name: 'RS Portal', identifier: 'RTS' }] },
+      work_item_activity: { data: [] },
+      work_item_comments: { data: [
+        {
+          id: 11,
+          author_id: 7,
+          body: '<p>In range</p>',
+          created_at: '2026-12-09T04:00:00Z',
+          work_items: { id: 50, project_id: 3, sequence_id: 14, name: 'API Keys UI', projects: { id: 3, name: 'RS Portal', identifier: 'RTS' } },
+        },
+        {
+          id: 12,
+          author_id: 1,
+          body: '<p>Different project & old date</p>',
+          created_at: '2026-11-01T04:00:00Z',
+          work_items: { id: 51, project_id: 99, sequence_id: 1, name: 'Other', projects: { id: 99, name: 'Other', identifier: 'OTH' } },
+        },
+      ] },
+      project_comments: { data: [] },
+      user_session_events: { data: [] },
+      weekly_reports: { data: [] },
+      timesheets: { data: [] },
+      attendance: { data: [] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+
+    const bad = await GET(new Request('http://localhost/api/admin/activity?type=bogus'));
+    expect(bad.status).toBe(400);
+
+    const badDates = await GET(new Request('http://localhost/api/admin/activity?from=2026-12-10&to=2026-12-01'));
+    expect(badDates.status).toBe(400);
+
+    const filtered = await GET(new Request(
+      'http://localhost/api/admin/activity?from=2026-12-08&to=2026-12-09&type=comment&projectId=3&role=lead&team=Technical',
+    ));
+    expect(filtered.status).toBe(200);
+    const body = await filtered.json() as { activities: { id: string }[] };
+    expect(body.activities.map(a => a.id)).toEqual(['wic-11']);
   });
 });

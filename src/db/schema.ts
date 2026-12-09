@@ -947,3 +947,42 @@ export const apiRateCounters = pgTable('api_rate_counters', {
 }, t => [primaryKey({ columns: [t.keyId, t.bucket, t.windowStart] }),
   check('api_rate_counters_bucket_check', sql`${t.bucket} = 'read:minute'`),
   check('api_rate_counters_count_check', sql`${t.count} >= 0`)]).enableRLS();
+
+// ── Activity v2 & Tool Utilization Telemetry (drizzle/0024) ──────────────
+// Server-only tables (RLS enabled, no client grants).
+export const userSessionEvents = pgTable('user_session_events', {
+  id:         bigserial('id', { mode: 'number' }).primaryKey(),
+  userId:     integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  eventType:  text('event_type').notNull(),
+  ip:         text('ip'),
+  country:    text('country'),
+  region:     text('region'),
+  city:       text('city'),
+  deviceType: text('device_type').notNull().default('unknown'),
+  browser:    text('browser'),
+  os:         text('os'),
+  createdAt:  timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+}, (t) => [
+  index('user_session_events_created_idx').on(t.createdAt.desc()),
+  index('user_session_events_user_created_idx').on(t.userId, t.createdAt.desc()),
+  check('user_session_events_event_type_check', sql`${t.eventType} IN ('login', 'logout')`),
+  check('user_session_events_device_type_check', sql`${t.deviceType} IN ('desktop', 'mobile', 'tablet', 'unknown')`),
+]).enableRLS();
+
+export const toolUsageEvents = pgTable('tool_usage_events', {
+  id:           bigserial('id', { mode: 'number' }).primaryKey(),
+  userId:       integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  toolKey:      text('tool_key').notNull(),
+  path:         text('path').notNull(),
+  deviceType:   text('device_type').notNull().default('unknown'),
+  windowBucket: timestamp('window_bucket', { withTimezone: true, mode: 'string' }).notNull(),
+  createdAt:    timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+}, (t) => [
+  unique('tool_usage_events_user_tool_window_uniq').on(t.userId, t.toolKey, t.windowBucket),
+  index('tool_usage_events_created_idx').on(t.createdAt.desc()),
+  index('tool_usage_events_tool_created_idx').on(t.toolKey, t.createdAt.desc()),
+  index('tool_usage_events_user_created_idx').on(t.userId, t.createdAt.desc()),
+  check('tool_usage_events_tool_key_check', sql`length(${t.toolKey}) BETWEEN 1 AND 64`),
+  check('tool_usage_events_path_check', sql`length(${t.path}) BETWEEN 1 AND 255`),
+  check('tool_usage_events_device_type_check', sql`${t.deviceType} IN ('desktop', 'mobile', 'tablet', 'unknown')`),
+]).enableRLS();
