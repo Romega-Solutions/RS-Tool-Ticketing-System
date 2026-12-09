@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { route, requireSession, parseBody, HttpError, forbidden, unauthorized } from '@/lib/api';
+import { route, requireSession, parseBody, HttpError, badRequest, forbidden, unauthorized } from '@/lib/api';
 import { normalizeRole } from '@/lib/rbac';
 import { enforceRateLimit, keyByUser } from '@/lib/rate-limit';
 import { generateKey, hashKey, pepper } from '@/lib/bot-api/keys';
+import { evaluateGeoAccess } from '@/lib/bot-api/geo';
+import { resolveKeyExpiresAt } from '@/lib/bot-api/lifecycle';
+import { recordApiGeoBlocked } from '@/lib/bot-api/audit';
 import { recordAudit } from '@/lib/audit';
 
 export const runtime = 'nodejs';
@@ -12,7 +15,7 @@ export const runtime = 'nodejs';
 const MAX_ACTIVE_KEYS = 5;
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 const REDACTED_KEY_COLUMNS =
-  'id, label, key_prefix, scopes, rate_read_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id';
+  'id, label, key_prefix, scopes, rate_read_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id, allowed_ips, allowed_domains, rotation_mode';
 
 const createKeySchema = z.object({
   label: z
@@ -21,6 +24,8 @@ const createKeySchema = z.object({
     .min(1, 'Label is required')
     .max(200, 'Label must be 200 characters or less')
     .refine((v) => !v.includes('\u0000'), 'Invalid characters'),
+  expiresInDays: z.number().int().min(1).max(365).optional(),
+  expiresAt: z.string().trim().min(1).max(64).optional(),
 }).strict();
 
 type KeyDbRow = {
@@ -34,6 +39,9 @@ type KeyDbRow = {
   expires_at: string;
   revoked_at: string | null;
   rotated_from_id: number | null;
+  allowed_ips?: string[] | null;
+  allowed_domains?: string[] | null;
+  rotation_mode?: string | null;
 };
 
 type UserGateRow = {
@@ -56,7 +64,7 @@ function isLiveKey(row: Pick<KeyDbRow, 'revoked_at' | 'expires_at'>, nowMs: numb
   return row.revoked_at == null && Date.parse(row.expires_at) > nowMs;
 }
 
-// Mirrors api_key_lifecycle_trigger() in drizzle/0022_user_scoped_api_keys.sql.
+// Mirrors api_key_lifecycle_trigger() in drizzle/0023_api_key_controls.sql.
 function computeLineageState(rows: KeyDbRow[], nowMs = Date.now()) {
   const livePredecessorIds = new Set<number>();
   for (const row of rows) {
@@ -90,6 +98,9 @@ function toRedactedKey(row: KeyDbRow, hasLiveSuccessor: boolean, nowMs = Date.no
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
     rotatedFromId: row.rotated_from_id,
+    allowedIps: row.allowed_ips ?? [],
+    allowedDomains: row.allowed_domains ?? [],
+    rotationMode: row.rotation_mode ?? null,
     status,
     hasLiveSuccessor,
   };
@@ -162,6 +173,28 @@ export const POST = noStoreRoute(async (req: Request) => {
     throw forbidden('AI API access is disabled for your account');
   }
 
+  const admin = createAdminClient();
+  const geo = evaluateGeoAccess(req.headers, []);
+  if (!geo.allowed) {
+    await recordApiGeoBlocked(admin, req, {
+      route: '/api/profile/api-keys',
+      userId: session.id,
+      country: geo.country,
+      region: geo.region,
+      ip: geo.ip,
+    });
+    await recordAudit({
+      actorId: session.id,
+      action: 'api_key.geo_blocked',
+      targetUserId: session.id,
+      details: { route: '/api/profile/api-keys', country: geo.country, region: geo.region },
+    });
+    return NextResponse.json(
+      { error: 'Access restricted to allowed regions', code: 'geo_restricted' },
+      { status: 403, headers: NO_STORE_HEADERS },
+    );
+  }
+
   await enforceRateLimit({
     key: keyByUser('profile-api-keys-write', session.id),
     limit: 20,
@@ -169,6 +202,10 @@ export const POST = noStoreRoute(async (req: Request) => {
   });
 
   const body = await parseBody(req, createKeySchema);
+  const expiresAt = resolveKeyExpiresAt({
+    expiresInDays: body.expiresInDays,
+    expiresAt: body.expiresAt,
+  });
 
   try {
     pepper();
@@ -176,7 +213,6 @@ export const POST = noStoreRoute(async (req: Request) => {
     throw new HttpError(503, 'API key service is unavailable');
   }
 
-  const admin = createAdminClient();
   const { data: existingRows, error: listErr } = await admin
     .from('api_keys')
     .select(REDACTED_KEY_COLUMNS)
@@ -205,12 +241,16 @@ export const POST = noStoreRoute(async (req: Request) => {
       project_ids: [],
       user_id: session.id,
       created_by: session.id,
+      expires_at: expiresAt,
     })
     .select(REDACTED_KEY_COLUMNS)
     .single();
 
   if (insertErr || !inserted) {
     const msg = insertErr?.message ?? '';
+    if (/expiration must be between 1 and 365 days/i.test(msg)) {
+      throw badRequest('API key expiration must be between 1 and 365 days from creation');
+    }
     if (/Active API key limit reached/i.test(msg)) {
       throw new HttpError(409, 'Maximum of 5 active API keys reached. Revoke an existing key first.');
     }
@@ -231,6 +271,7 @@ export const POST = noStoreRoute(async (req: Request) => {
       keyPrefix: row.key_prefix,
       label: row.label,
       scope: 'portal:read',
+      expiresAt: row.expires_at,
     },
   });
 

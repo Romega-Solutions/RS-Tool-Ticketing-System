@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 const ADMIN_KEY_COLUMNS =
-  'id, label, key_prefix, scopes, project_ids, rate_read_per_min, created_by, created_at, last_used_at, expires_at, revoked_at, revoked_by, revoke_reason, rotated_from_id, user_id';
+  'id, label, key_prefix, scopes, project_ids, rate_read_per_min, created_by, created_at, last_used_at, expires_at, revoked_at, revoked_by, revoke_reason, rotated_from_id, user_id, allowed_ips, allowed_domains, rotation_mode';
 
 const querySchema = z.object({
   userId: z
@@ -37,6 +37,9 @@ type ApiKeyRow = {
   revoke_reason: string | null;
   rotated_from_id: number | null;
   user_id: number | null;
+  allowed_ips?: string[] | null;
+  allowed_domains?: string[] | null;
+  rotation_mode?: string | null;
 };
 
 type UserRow = {
@@ -163,6 +166,9 @@ export const GET = noStoreRoute(async (req: Request) => {
       revokeReason: row.revoke_reason,
       rotatedFromId: row.rotated_from_id,
       userId: row.user_id,
+      allowedIps: row.allowed_ips ?? [],
+      allowedDomains: row.allowed_domains ?? [],
+      rotationMode: row.rotation_mode ?? null,
       ownerName: owner?.name ?? null,
       ownerEmail: owner?.email ?? null,
       ownerRole: owner?.role ? normalizeRole(owner.role) : null,

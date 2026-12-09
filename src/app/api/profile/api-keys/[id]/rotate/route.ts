@@ -5,15 +5,22 @@ import { route, requireSession, HttpError, badRequest, forbidden, notFound, unau
 import { normalizeRole } from '@/lib/rbac';
 import { enforceRateLimit, keyByUser } from '@/lib/rate-limit';
 import { generateKey, hashKey, pepper } from '@/lib/bot-api/keys';
+import { evaluateGeoAccess } from '@/lib/bot-api/geo';
+import { resolveKeyExpiresAt } from '@/lib/bot-api/lifecycle';
+import { recordApiGeoBlocked } from '@/lib/bot-api/audit';
 import { recordAudit } from '@/lib/audit';
 
 export const runtime = 'nodejs';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 const REDACTED_KEY_COLUMNS =
-  'id, label, key_prefix, scopes, rate_read_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id';
+  'id, label, key_prefix, scopes, rate_read_per_min, created_at, last_used_at, expires_at, revoked_at, rotated_from_id, allowed_ips, allowed_domains, rotation_mode';
 
-const emptyBodySchema = z.object({}).strict();
+const rotateBodySchema = z.object({
+  mode: z.enum(['graceful', 'instant']).optional(),
+  expiresInDays: z.number().int().min(1).max(365).optional(),
+  expiresAt: z.string().trim().min(1).max(64).optional(),
+}).strict();
 
 type KeyDbRow = {
   id: number;
@@ -26,6 +33,9 @@ type KeyDbRow = {
   expires_at: string;
   revoked_at: string | null;
   rotated_from_id: number | null;
+  allowed_ips?: string[] | null;
+  allowed_domains?: string[] | null;
+  rotation_mode?: string | null;
   user_id?: number | null;
 };
 
@@ -46,19 +56,23 @@ async function parseKeyId(params: Promise<{ id: string }>): Promise<number> {
   return id;
 }
 
-async function parseEmptyOrStrictObject(req: Request): Promise<void> {
+async function parseRotateBody(req: Request): Promise<z.infer<typeof rotateBodySchema>> {
   const rawText = await req.text();
-  if (rawText.trim() === '') return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw badRequest('Invalid JSON body');
+  let parsed: unknown = {};
+  if (rawText.trim() !== '') {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw badRequest('Invalid JSON body');
+    }
   }
-  const result = emptyBodySchema.safeParse(parsed);
+  const result = rotateBodySchema.safeParse(parsed);
   if (!result.success) {
-    throw badRequest('Request body must be empty');
+    const first = result.error.issues[0];
+    const path = first?.path?.join('.');
+    throw badRequest(first ? (path ? `${path}: ${first.message}` : first.message) : 'Invalid request body');
   }
+  return result.data;
 }
 
 function toRedactedKey(row: KeyDbRow) {
@@ -78,6 +92,9 @@ function toRedactedKey(row: KeyDbRow) {
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
     rotatedFromId: row.rotated_from_id,
+    allowedIps: row.allowed_ips ?? [],
+    allowedDomains: row.allowed_domains ?? [],
+    rotationMode: row.rotation_mode ?? null,
     status,
     hasLiveSuccessor: false,
   };
@@ -108,6 +125,30 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
     throw forbidden('AI API access is disabled for your account');
   }
 
+  const geo = evaluateGeoAccess(req.headers, []);
+  if (!geo.allowed) {
+    const rawId = (await context.params).id;
+    const keyIdForLog = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : null;
+    await recordApiGeoBlocked(admin, req, {
+      route: '/api/profile/api-keys/{id}/rotate',
+      userId: session.id,
+      keyId: keyIdForLog,
+      country: geo.country,
+      region: geo.region,
+      ip: geo.ip,
+    });
+    await recordAudit({
+      actorId: session.id,
+      action: 'api_key.geo_blocked',
+      targetUserId: session.id,
+      details: { route: '/api/profile/api-keys/{id}/rotate', keyId: keyIdForLog, country: geo.country, region: geo.region },
+    });
+    return NextResponse.json(
+      { error: 'Access restricted to allowed regions', code: 'geo_restricted' },
+      { status: 403, headers: NO_STORE_HEADERS },
+    );
+  }
+
   await enforceRateLimit({
     key: keyByUser('profile-api-keys-write', session.id),
     limit: 20,
@@ -115,7 +156,12 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
   });
 
   const keyId = await parseKeyId(context.params);
-  await parseEmptyOrStrictObject(req);
+  const body = await parseRotateBody(req);
+  const mode = body.mode ?? 'graceful';
+  const expiresAt = resolveKeyExpiresAt({
+    expiresInDays: body.expiresInDays,
+    expiresAt: body.expiresAt,
+  });
 
   try {
     pepper();
@@ -159,7 +205,7 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
   const { prefix, token } = generateKey();
   const keyHash = hashKey(token);
 
-  // api_key_lifecycle_trigger() assigns expires_at (+90d) and atomically clamps predecessor expiry to <= 24h.
+  // api_key_lifecycle_trigger() handles instant revoke vs 24h overlap and expiration validation atomically.
   const { data: inserted, error: insertErr } = await admin
     .from('api_keys')
     .insert({
@@ -171,12 +217,17 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
       user_id: session.id,
       created_by: session.id,
       rotated_from_id: predecessor.id,
+      rotation_mode: mode,
+      expires_at: expiresAt,
     })
     .select(REDACTED_KEY_COLUMNS)
     .single();
 
   if (insertErr || !inserted) {
     const msg = insertErr?.message ?? '';
+    if (/expiration must be between 1 and 365 days/i.test(msg)) {
+      throw badRequest('API key expiration must be between 1 and 365 days from creation');
+    }
     if (/Predecessor already has a live successor|Predecessor unavailable|Active API key limit reached/i.test(msg)) {
       throw new HttpError(409, 'This API key cannot be rotated');
     }
@@ -199,6 +250,8 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
       previousKeyPrefix: predecessor.key_prefix,
       label: row.label,
       scope: 'portal:read',
+      mode,
+      expiresAt: row.expires_at,
     },
   });
 
@@ -206,6 +259,7 @@ export const POST = noStoreRoute(async (req: Request, context: { params: Promise
     {
       key: toRedactedKey(row),
       plaintextToken: token,
+      mode,
     },
     { status: 201, headers: NO_STORE_HEADERS },
   );

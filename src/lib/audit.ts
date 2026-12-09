@@ -16,7 +16,9 @@ export type AuditAction =
   | 'user.updated'
   | 'api_key.created'
   | 'api_key.rotated'
-  | 'api_key.revoked';
+  | 'api_key.revoked'
+  | 'api_key.geo_blocked'
+  | 'api_key.restrictions_updated';
 
 export type FieldChange = { from: unknown; to: unknown };
 export type FieldChanges = Record<string, FieldChange>;
@@ -329,6 +331,14 @@ export function describeAudit(action: string, details: Record<string, unknown> |
     case 'api_key.revoked': {
       const label = typeof details?.label === 'string' && details.label ? details.label : null;
       return label ? `Revoked an AI API key (${label})` : 'Revoked an AI API key';
+    }
+    case 'api_key.geo_blocked': {
+      const country = typeof details?.country === 'string' && details.country ? details.country : 'unknown region';
+      return `Blocked an AI API key operation from ${country}`;
+    }
+    case 'api_key.restrictions_updated': {
+      const label = typeof details?.label === 'string' && details.label ? details.label : null;
+      return label ? `Updated IP/domain allowlists for AI API key (${label})` : 'Updated IP/domain allowlists for an AI API key';
     }
     default:                  return `Admin action: ${action}`;
   }

@@ -678,6 +678,46 @@ export const PATCH = noStoreRoute(async (req: Request) => {
     if (activeChanged && Number(updated.is_active) === 0) {
       await removeUserFromAllProjects(body.id);
     }
+    // Auto-revoke personal AI API keys when deactivated or demoted below Lead
+    // so a future re-promotion cannot resurrect old keys.
+    const beforeNormRole = normalizeRole(String(before.role ?? 'ic'));
+    const afterNormRole = normalizeRole(String(updated.role ?? 'ic'));
+    const deactivated = activeChanged && Number(updated.is_active) === 0;
+    const demotedBelowLead =
+      (beforeNormRole === 'lead' || beforeNormRole === 'admin') &&
+      afterNormRole !== 'lead' &&
+      afterNormRole !== 'admin';
+    if (deactivated || demotedBelowLead) {
+      const nowIso = new Date().toISOString();
+      const revokeReason = deactivated ? 'User account deactivated' : 'Role demoted below Lead';
+      const { data: revokedRows, error: revokeErr } = await admin
+        .from('api_keys')
+        .update({
+          revoked_at: nowIso,
+          revoked_by: session.id,
+          revoke_reason: revokeReason,
+        })
+        .eq('user_id', body.id)
+        .is('revoked_at', null)
+        .gt('expires_at', nowIso)
+        .contains('scopes', ['portal:read'])
+        .select('id');
+      if (revokeErr) {
+        console.error('[admin/users] auto-revoke API keys failed:', revokeErr);
+      } else if (Array.isArray(revokedRows) && revokedRows.length > 0) {
+        await recordAudit({
+          actorId: session.id,
+          action: 'api_key.revoked',
+          targetUserId: body.id,
+          details: {
+            autoRevoked: true,
+            reason: revokeReason,
+            revokedKeyCount: revokedRows.length,
+            keyIds: revokedRows.map((r) => (r as { id: number }).id),
+          },
+        });
+      }
+    }
     const patchAudit = buildUserPatchAudit(
       { ...before, role: String(before.role), is_active: Number(before.is_active) },
       { ...updated, role: String(updated.role), is_active: Number(updated.is_active) },

@@ -21,7 +21,9 @@ export type NotificationType =
   // approved / waiting on admin, and the supervisor's "still waiting" reminder.
   | 'time_edit_received' | 'time_edit_update' | 'time_edit_reminder'
   // In-app only: SOW end-date milestone (HR admins + the employee's lead).
-  | 'sow_end';
+  | 'sow_end'
+  // In-app only: 7-day pre-expiry reminder for personal AI API keys.
+  | 'api_key_expiring';
 
 // ── Per-user email preferences ─────────────────────────────────────────────
 // Mirrors users.notification_prefs (jsonb, default all-on — see schema.ts).
