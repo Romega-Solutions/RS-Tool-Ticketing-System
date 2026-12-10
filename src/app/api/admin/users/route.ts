@@ -700,7 +700,6 @@ export const PATCH = noStoreRoute(async (req: Request) => {
         .eq('user_id', body.id)
         .is('revoked_at', null)
         .gt('expires_at', nowIso)
-        .contains('scopes', ['portal:read'])
         .select('id');
       if (revokeErr) {
         console.error('[admin/users] auto-revoke API keys failed:', revokeErr);

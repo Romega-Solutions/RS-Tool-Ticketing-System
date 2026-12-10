@@ -28,13 +28,23 @@ import {
   formatManilaDateTime,
   OutcomeBadge,
 } from '@/components/api-key-audit-shared';
+import { PORTAL_SCOPES, type PortalScope } from '@/lib/bot-api/scopes';
+
+export interface ProfileApiKeyProject {
+  id: number;
+  identifier: string;
+  name: string;
+}
 
 export interface ProfileApiKey {
   id: number;
   label: string;
   keyPrefix: string;
   scopes: string[];
+  projectIds?: number[];
+  projects?: ProfileApiKeyProject[];
   rateReadPerMin: number;
+  rateWritePerMin?: number;
   createdAt: string;
   lastUsedAt: string | null;
   expiresAt: string;
@@ -46,6 +56,13 @@ export interface ProfileApiKey {
   status: 'active' | 'revoked' | 'expired';
   hasLiveSuccessor: boolean;
 }
+
+const SCOPE_META: Record<PortalScope, { label: string; description: string }> = {
+  'portal:read': { label: 'Read', description: 'View visible portal data, projects, tasks, and reports.' },
+  'portal:create': { label: 'Create', description: 'Create new tasks and post task comments inside your projects.' },
+  'portal:update': { label: 'Update', description: 'Edit task details, states, priorities, due dates, and assignees.' },
+  'portal:delete': { label: 'Delete', description: 'Archive tasks inside projects you belong to.' },
+};
 
 export interface ProfileApiKeysProps {
   isImpersonating: boolean;
@@ -191,10 +208,14 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
   const [apiAccessEnabled, setApiAccessEnabled] = useState(initialApiAccessEnabled);
   const [maxActiveKeys, setMaxActiveKeys] = useState(5);
   const [activeCount, setActiveCount] = useState(0);
+  const [availableProjects, setAvailableProjects] = useState<ProfileApiKeyProject[]>([]);
   const [keys, setKeys] = useState<ProfileApiKey[]>([]);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [label, setLabel] = useState('');
+  const [createScopes, setCreateScopes] = useState<PortalScope[]>(['portal:read']);
+  const [confirmDeleteScope, setConfirmDeleteScope] = useState(false);
+  const [createProjectIds, setCreateProjectIds] = useState<number[]>([]);
   const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>(90);
   const [createCustomDate, setCreateCustomDate] = useState(() => manilaDateInputValue(90));
   const [createError, setCreateError] = useState('');
@@ -226,11 +247,13 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
     apiAccessEnabled?: boolean;
     maxActiveKeys?: number;
     activeCount?: number;
+    availableProjects?: ProfileApiKeyProject[];
     keys?: ProfileApiKey[];
   }) => {
     setApiAccessEnabled(Boolean(data.apiAccessEnabled ?? true));
     setMaxActiveKeys(data.maxActiveKeys ?? 5);
     setActiveCount(data.activeCount ?? 0);
+    setAvailableProjects(Array.isArray(data.availableProjects) ? data.availableProjects : []);
     setKeys(Array.isArray(data.keys) ? data.keys : []);
   }, []);
 
@@ -243,6 +266,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
         apiAccessEnabled?: boolean;
         maxActiveKeys?: number;
         activeCount?: number;
+        availableProjects?: ProfileApiKeyProject[];
         keys?: ProfileApiKey[];
         error?: string;
       };
@@ -289,6 +313,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
           apiAccessEnabled?: boolean;
           maxActiveKeys?: number;
           activeCount?: number;
+          availableProjects?: ProfileApiKeyProject[];
           keys?: ProfileApiKey[];
           error?: string;
         };
@@ -329,12 +354,39 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
     setCopiedSnippet(false);
   };
 
+  const toggleCreateScope = (scope: PortalScope) => {
+    setCreateScopes((prev) => {
+      const exists = prev.includes(scope);
+      const next = exists ? prev.filter((s) => s !== scope) : [...prev, scope];
+      if (scope === 'portal:delete' && exists) {
+        setConfirmDeleteScope(false);
+      }
+      return PORTAL_SCOPES.filter((s) => next.includes(s));
+    });
+  };
+
+  const toggleCreateProject = (projectId: number) => {
+    setCreateProjectIds((prev) =>
+      prev.includes(projectId)
+        ? prev.filter((id) => id !== projectId)
+        : [...prev, projectId].sort((a, b) => a - b),
+    );
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isImpersonating || !apiAccessEnabled) return;
     const trimmed = label.trim();
     if (!trimmed) {
       setCreateError('Please enter a name for this key.');
+      return;
+    }
+    if (createScopes.length === 0) {
+      setCreateError('Select at least one permission scope.');
+      return;
+    }
+    if (createScopes.includes('portal:delete') && !confirmDeleteScope) {
+      setCreateError('Confirm that you understand Delete access can archive tasks.');
       return;
     }
     const expiry = buildExpiryPayload(createExpiryPreset, createCustomDate);
@@ -348,7 +400,12 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
       const res = await fetch('/api/profile/api-keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label: trimmed, ...expiry.payload }),
+        body: JSON.stringify({
+          label: trimmed,
+          scopes: createScopes,
+          ...(createProjectIds.length > 0 ? { projectIds: createProjectIds } : {}),
+          ...expiry.payload,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         key?: ProfileApiKey;
@@ -362,6 +419,9 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
       }
       setCreateOpen(false);
       setLabel('');
+      setCreateScopes(['portal:read']);
+      setConfirmDeleteScope(false);
+      setCreateProjectIds([]);
       setRevealed({
         label: data.key.label,
         plaintextToken: data.plaintextToken,
@@ -492,7 +552,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
               )}
             </div>
             <p className="text-xs text-(--rs-neutral-grey-500) mt-0.5">
-              Connect AI assistants like Claude or Cursor to read the same RS Portal data your account can see. Choose custom lifetimes up to 1 year.
+              Connect AI assistants like Claude or Cursor to read or update RS Portal projects you belong to. Choose custom lifetimes up to 1 year.
             </p>
           </div>
         </div>
@@ -501,6 +561,9 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
           type="button"
           onClick={() => {
             setLabel('');
+            setCreateScopes(['portal:read']);
+            setConfirmDeleteScope(false);
+            setCreateProjectIds([]);
             setCreateExpiryPreset(90);
             setCreateCustomDate(manilaDateInputValue(90));
             setCreateError('');
@@ -565,6 +628,7 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                   <tr className="border-b border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50)">
                     <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Label</th>
                     <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Key</th>
+                    <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Scopes &amp; Projects</th>
                     <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Status</th>
                     <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Created</th>
                     <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">Last Used</th>
@@ -583,6 +647,29 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                           <code className="rounded bg-(--rs-neutral-grey-100) px-2 py-0.5 font-mono text-xs text-(--rs-neutral-grey-700)">
                             rsb_live_{item.keyPrefix}…
                           </code>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap gap-1">
+                            {item.scopes.map((scope) => (
+                              <span
+                                key={scope}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                  scope === 'portal:delete'
+                                    ? 'bg-red-50 text-red-700 border border-red-200'
+                                    : scope === 'portal:read'
+                                      ? 'bg-(--rs-neutral-grey-100) text-(--rs-neutral-grey-700)'
+                                      : 'bg-(--rs-primary-50) text-(--rs-primary-700)'
+                                }`}
+                              >
+                                {scope}
+                              </span>
+                            ))}
+                          </div>
+                          <div className="mt-1 text-[11px] text-(--rs-neutral-grey-500)">
+                            {item.projects && item.projects.length > 0
+                              ? `Projects: ${item.projects.map((p) => p.identifier).join(', ')}`
+                              : 'All your projects'}
+                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <StatusBadge item={item} />
@@ -733,11 +820,11 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
 
       {/* Create Key Dialog */}
       <Dialog open={createOpen} onOpenChange={(open) => { if (!creating) setCreateOpen(open); }}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Create AI API Key</DialogTitle>
             <DialogDescription>
-              Give this key a label and choose how long it stays active before expiring automatically.
+              Give this key a label, choose its permission scopes, and set an expiration up to 1 year.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreate} className="space-y-4">
@@ -762,6 +849,114 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
                 className="w-full rounded-lg border border-(--rs-neutral-grey-200) px-3 py-2 text-sm text-(--rs-neutral-grey-900) outline-none transition-all focus:border-(--rs-primary-400) focus:ring-2 focus:ring-(--rs-primary-100)"
               />
             </div>
+
+            <div className="space-y-2">
+              <span className="block text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">
+                Permission Scopes
+              </span>
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {PORTAL_SCOPES.map((scope) => {
+                  const checked = createScopes.includes(scope);
+                  const meta = SCOPE_META[scope];
+                  const isDelete = scope === 'portal:delete';
+                  return (
+                    <label
+                      key={scope}
+                      className={`flex items-start gap-2 rounded-lg border p-2.5 cursor-pointer transition-colors ${
+                        checked
+                          ? isDelete
+                            ? 'border-red-400 bg-red-50/70'
+                            : 'border-(--rs-primary-500) bg-(--rs-primary-50)/50'
+                          : 'border-(--rs-neutral-grey-200) hover:bg-(--rs-neutral-grey-50)'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCreateScope(scope)}
+                        className={`mt-0.5 ${isDelete ? 'accent-red-600' : 'accent-(--rs-primary-600)'}`}
+                      />
+                      <div className="text-xs leading-snug">
+                        <div className="font-semibold text-(--rs-neutral-grey-900)">
+                          {meta.label}{' '}
+                          <code className="font-mono text-[10px] font-normal text-(--rs-neutral-grey-500)">
+                            ({scope})
+                          </code>
+                        </div>
+                        <p className="text-[11px] text-(--rs-neutral-grey-500) mt-0.5">{meta.description}</p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {createScopes.includes('portal:delete') && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
+                    <span>
+                      Delete access allows this key to archive tasks inside your projects. Only grant it if an automated workflow needs to remove tasks.
+                    </span>
+                  </div>
+                  <label className="flex items-center gap-2 font-medium text-red-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmDeleteScope}
+                      onChange={(e) => setConfirmDeleteScope(e.target.checked)}
+                      className="accent-red-600"
+                    />
+                    <span>I understand this key can archive tasks in permitted projects.</span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {availableProjects.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="block text-xs font-semibold uppercase tracking-wide text-(--rs-neutral-grey-500)">
+                    Project Scope (Optional)
+                  </span>
+                  {createProjectIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCreateProjectIds([])}
+                      className="text-[11px] font-medium text-(--rs-primary-600) hover:underline cursor-pointer"
+                    >
+                      Clear (all my projects)
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-36 overflow-y-auto rounded-lg border border-(--rs-neutral-grey-200) divide-y divide-(--rs-neutral-grey-100)">
+                  {availableProjects.map((proj) => {
+                    const checked = createProjectIds.includes(proj.id);
+                    return (
+                      <label
+                        key={proj.id}
+                        className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-(--rs-neutral-grey-50) cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleCreateProject(proj.id)}
+                          className="accent-(--rs-primary-600)"
+                        />
+                        <span className="rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-mono text-[10px] font-medium text-(--rs-neutral-grey-700)">
+                          {proj.identifier}
+                        </span>
+                        <span className="text-(--rs-neutral-grey-800) truncate">{proj.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-(--rs-neutral-grey-500)">
+                  {createProjectIds.length === 0
+                    ? 'Applies to all projects your account belongs to.'
+                    : `Pinned to ${createProjectIds.length} selected project${createProjectIds.length === 1 ? '' : 's'}.`}
+                </p>
+              </div>
+            )}
+
             <ExpirySelector
               idPrefix="create-key"
               preset={createExpiryPreset}
@@ -775,7 +970,12 @@ export function ProfileApiKeys({ isImpersonating, initialApiAccessEnabled }: Pro
               </Button>
               <Button
                 type="submit"
-                disabled={creating || !label.trim()}
+                disabled={
+                  creating ||
+                  !label.trim() ||
+                  createScopes.length === 0 ||
+                  (createScopes.includes('portal:delete') && !confirmDeleteScope)
+                }
                 className="gap-1.5 bg-(--rs-primary-500) text-white hover:bg-(--rs-primary-600)"
               >
                 {creating && <Loader2 className="h-4 w-4 animate-spin" />}

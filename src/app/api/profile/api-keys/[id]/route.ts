@@ -4,6 +4,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { route, requireSession, HttpError, badRequest, forbidden, notFound, unauthorized } from '@/lib/api';
 import { normalizeRole } from '@/lib/rbac';
 import { enforceRateLimit, keyByUser } from '@/lib/rate-limit';
+import { isPortalKeyScopes } from '@/lib/bot-api/scopes';
 import { recordAudit } from '@/lib/audit';
 
 export const runtime = 'nodejs';
@@ -104,7 +105,7 @@ export const DELETE = noStoreRoute(async (req: Request, context: { params: Promi
 
   if (fetchErr) throw new HttpError(500, 'Failed to look up API key');
   const key = existing as KeyLookupRow | null;
-  if (!key || key.user_id !== session.id || !Array.isArray(key.scopes) || !key.scopes.includes('portal:read')) {
+  if (!key || key.user_id !== session.id || !isPortalKeyScopes(key.scopes)) {
     throw notFound('API key not found');
   }
 
@@ -137,7 +138,7 @@ export const DELETE = noStoreRoute(async (req: Request, context: { params: Promi
       keyId: key.id,
       keyPrefix: key.key_prefix,
       label: key.label,
-      scope: 'portal:read',
+      scopes: key.scopes,
       ...(reason ? { reason } : {}),
     },
   });

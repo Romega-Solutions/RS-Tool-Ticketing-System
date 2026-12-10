@@ -76,7 +76,11 @@ export async function me(c: ReadContext) {
   parse(c.req, z.object({}).strict());
   const base = {
     label: clean(c.key.label), scopes: c.key.scopes, project_ids: c.key.project_ids,
-    limits: { read_per_min: c.key.rate_read_per_min }, expires_at: c.key.expires_at,
+    limits: {
+      read_per_min: c.key.rate_read_per_min,
+      write_per_min: c.key.rate_write_per_min ?? 30,
+    },
+    expires_at: c.key.expires_at,
   };
   if (!c.visibility) return result(base, ['label']);
   const v = c.visibility;

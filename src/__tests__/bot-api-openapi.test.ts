@@ -36,6 +36,9 @@ function hasParam(params: Array<{ name?: string; $ref?: string }>, name: string)
   if (name === 'If-None-Match') {
     return params.some(p => p.name === 'If-None-Match' || p.$ref === '#/components/parameters/conditional');
   }
+  if (name === 'Idempotency-Key') {
+    return params.some(p => p.name === 'Idempotency-Key' || p.$ref === '#/components/parameters/idempotencyKey');
+  }
   return params.some(p => p.name === name || p.$ref?.endsWith('/' + name));
 }
 
@@ -47,14 +50,28 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
   });
 
   // [AC-15 | AC-21 | SPEC-portal-api-phase2 | BR-001 | FR-009 | NFR-001]
-  it('verifies all 20 route files exist, export GET-guarded handlers, and declare expected scopes', () => {
+  it('verifies all 20 route files exist, export guarded handlers, and declare expected scopes', () => {
+    const WRITE_TASK_SCOPES: Record<string, string[]> = {
+      '/api/bot/v1/tasks': ["scope: 'tasks:read'", "scope: 'portal:create'"],
+      '/api/bot/v1/tasks/{id}': ["scope: 'tasks:read'", "scope: 'portal:update'", "scope: 'portal:delete'"],
+      '/api/bot/v1/tasks/{id}/comments': ["scope: 'tasks:read'", "scope: 'portal:create'"],
+    };
+
     for (const path of PHASE1_PATHS) {
       const file = 'src/app' + path.replaceAll('{id}', '[id]') + '/route.ts';
       expect(existsSync(file), `Missing Phase 1 route file: ${file}`).toBe(true);
       const source = readFileSync(file, 'utf8');
       expect(source.includes("runtime = 'nodejs'")).toBe(true);
       expect(source.includes("dynamic = 'force-dynamic'")).toBe(true);
-      expect(source.includes("botRoute('tasks:read'")).toBe(true);
+      const expectedWriteScopes = WRITE_TASK_SCOPES[path];
+      if (expectedWriteScopes) {
+        expect(source.includes('botResourceRoute(')).toBe(true);
+        for (const snippet of expectedWriteScopes) {
+          expect(source.includes(snippet)).toBe(true);
+        }
+      } else {
+        expect(source.includes("botRoute('tasks:read'")).toBe(true);
+      }
       for (const method of ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE']) {
         expect(source.includes(`guarded as ${method}`)).toBe(true);
       }
@@ -75,15 +92,21 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
   });
 
   // [AC-21 | SPEC-portal-api-phase2 | FR-009..FR-015 | NFR-001]
-  it('defines all 20 GET-only paths in OpenAPI 3.1.0 with Bearer security, envelopes, and no write surface', () => {
+  it('defines all 20 paths in OpenAPI 3.1.0 with Bearer security, envelopes, and project-scoped task writes', () => {
     expect(contract.openapi).toBe('3.1.0');
     expect(contract.security).toEqual([{ BearerAuth: [] }]);
     expect(contract.components.securitySchemes.BearerAuth.scheme).toBe('bearer');
     expect(Object.keys(contract.paths).sort()).toEqual([...ALL_PATHS].sort());
 
+    const EXPECTED_METHODS: Record<string, string[]> = {
+      '/api/bot/v1/tasks': ['get', 'post'],
+      '/api/bot/v1/tasks/{id}': ['get', 'patch', 'delete'],
+      '/api/bot/v1/tasks/{id}/comments': ['get', 'post'],
+    };
+
     const allowedCodes = new Set(['200', '304', '400', '401', '403', '404', '405', '429', '503']);
     for (const path of ALL_PATHS) {
-      expect(Object.keys(contract.paths[path])).toEqual(['get']);
+      expect(Object.keys(contract.paths[path])).toEqual(EXPECTED_METHODS[path] ?? ['get']);
       const op = contract.paths[path].get;
       const codes = Object.keys(op.responses);
       for (const requiredCode of ['200', '304', '400', '401', '403', '405', '429', '503']) {
@@ -98,7 +121,16 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
       expect(op.responses['429'].headers['Retry-After']).toBeDefined();
     }
 
-    for (const name of ['MeResponse', 'TaskResponse', 'ListResponse', 'DashboardResponse', 'AdminOverviewResponse']) {
+    expect(hasParam(contract.paths['/api/bot/v1/tasks'].post.parameters, 'Idempotency-Key')).toBe(true);
+    expect(hasParam(contract.paths['/api/bot/v1/tasks/{id}/comments'].post.parameters, 'Idempotency-Key')).toBe(true);
+    expect(contract.paths['/api/bot/v1/tasks'].post.responses['201']).toBeDefined();
+    expect(contract.paths['/api/bot/v1/tasks'].post.responses['409']).toBeDefined();
+    expect(contract.paths['/api/bot/v1/tasks/{id}'].patch.responses['200']).toBeDefined();
+    expect(contract.paths['/api/bot/v1/tasks/{id}'].delete.responses['200']).toBeDefined();
+    expect(contract.paths['/api/bot/v1/tasks/{id}/comments'].post.responses['201']).toBeDefined();
+    expect(contract.paths['/api/bot/v1/tasks/{id}/comments'].post.responses['409']).toBeDefined();
+
+    for (const name of ['MeResponse', 'TaskResponse', 'ListResponse', 'DashboardResponse', 'AdminOverviewResponse', 'DeleteTaskResponse', 'CommentResponse']) {
       expect(contract.components.schemas[name].required).toEqual(['v', 'rid', 'data', 'untrusted']);
       expect(contract.components.schemas[name].additionalProperties).toBe(false);
     }
@@ -114,7 +146,12 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
     ]);
     expect(Object.keys(meAccount.properties)).toEqual(meAccount.required);
     expect(meAccount.properties.role.enum).toEqual(['lead', 'admin']);
-    expect(contract.components.schemas.Me.properties.scopes.items.enum).toEqual(['tasks:read', 'portal:read']);
+    expect(contract.components.schemas.Me.properties.scopes.items.enum).toEqual([
+      'tasks:read', 'portal:read', 'portal:create', 'portal:update', 'portal:delete',
+    ]);
+    expect(Object.keys(contract.components.schemas.Me.properties.limits.properties)).toEqual([
+      'read_per_min', 'write_per_min',
+    ]);
   });
 
   // [AC-21 | SPEC-portal-api-phase2 | FR-009..FR-015 | NFR-004]

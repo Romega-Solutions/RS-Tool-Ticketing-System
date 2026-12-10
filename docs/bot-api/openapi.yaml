@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "RS Portal Read-Only API (v1)",
-    "version": "0.2.0",
-    "description": "Server-to-server Bearer access only (example placeholder token: rsb_live_example_placeholder). Supports static project bot keys (tasks:read) on the 7 task endpoints and user-scoped personal keys (portal:read) across all 20 GET endpoints under /api/bot/v1/*. For portal:read keys, every request resolves live account eligibility (active Lead, Admin, or Founder with API access enabled), per-user tool permissions, project memberships, and reporting-tree visibility from PostgreSQL with zero positive auth cache. Staff hourly pay rates, contractor payment details, and credential secrets are excluded across all roles.\nNo cookies or CORS; requests with an Origin header fail 403 origin_denied. Default 120 reads/minute per key including /me and 304. Unknown or duplicate query parameters and fields fail 400 invalid_request. No business writes; HEAD, OPTIONS, and other non-GET methods return audited 405 (Allow: GET).\nStrong ETags cover complete selected representations (path, sorted query, payload, untrusted), excluding rid. Responses set Cache-Control: private, no-store and Vary: Authorization. User-authored text passes through HTML-to-plain-text sanitization, bounds strings to 1,500 Unicode characters by default (16,000 when full=1 is supported), validates http/https links without embedded credentials, and lists present untrusted fields in envelope untrusted. Business timestamps normalize to UTC ISO-8601 Z with six fractional digits (microsecond precision)."
+    "title": "RS Portal API (v1)",
+    "version": "0.3.0",
+    "description": "Server-to-server Bearer access only (example placeholder token: rsb_live_example_placeholder). Supports static project bot keys (tasks:read) on the 7 task GET endpoints and user-scoped personal keys (portal:read, portal:create, portal:update, portal:delete) under /api/bot/v1/*. Every request resolves live account eligibility (active Lead, Admin, or Founder with API access enabled), per-user tool permissions, project memberships, optional key-level project_ids pins, and reporting-tree visibility from PostgreSQL with zero positive auth cache. Staff hourly pay rates, contractor payment details, user management, roles, and API key management are excluded across all roles.\nNo cookies or CORS unless Origin matches an explicit key allowlist; unallowed Origin headers fail 403 origin_denied. Default 120 reads/minute and 30 writes/minute per key. POST writes support Idempotency-Key (24-hour deduplication window). Unsupported HTTP methods return audited 405 with Allow headers.\nStrong ETags cover complete selected GET representations (path, sorted query, payload, untrusted), excluding rid. Responses set Cache-Control: private, no-store and Vary: Authorization."
   },
   "security": [
     {
@@ -39,7 +39,7 @@
                     "label": "bot-a",
                     "scopes": ["tasks:read"],
                     "project_ids": [1],
-                    "limits": { "read_per_min": 120 },
+                    "limits": { "read_per_min": 120, "write_per_min": 30 },
                     "expires_at": "2026-12-01T00:00:00Z"
                   },
                   "untrusted": ["label"]
@@ -472,7 +472,7 @@
               "X-Request-Id": { "schema": { "type": "string" }, "description": "Server-generated correlation id, including on 304." },
               "Cache-Control": { "schema": { "const": "private, no-store" } },
               "Vary": { "schema": { "const": "Authorization" } },
-              "Allow": { "schema": { "const": "GET" } }
+              "Allow": { "schema": { "const": "GET, POST" } }
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           },
@@ -495,6 +495,49 @@
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           }
+        }
+      },
+      "post": {
+        "operationId": "createTask",
+        "summary": "Create a task in an active project the key owner belongs to (and within key project_ids if set). Requires portal:create.",
+        "parameters": [
+          { "$ref": "#/components/parameters/idempotencyKey" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTaskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created task representation.",
+            "headers": {
+              "X-Request-Id": { "schema": { "type": "string" } },
+              "Cache-Control": { "schema": { "const": "private, no-store" } },
+              "Vary": { "schema": { "const": "Authorization" } },
+              "X-Idempotent-Replay": { "schema": { "type": "string", "enum": ["true"] } }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid body or header", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Invalid credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "403": { "description": "Scope, geo, origin, or project boundary denied", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Project missing or archived", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Unsupported method", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "409": { "description": "Idempotency-Key reused with different request payload", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": {
+            "description": "Write budget exceeded",
+            "headers": { "Retry-After": { "schema": { "type": "integer", "minimum": 1 } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": { "description": "Service unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },
@@ -600,7 +643,7 @@
               "X-Request-Id": { "schema": { "type": "string" }, "description": "Server-generated correlation id, including on 304." },
               "Cache-Control": { "schema": { "const": "private, no-store" } },
               "Vary": { "schema": { "const": "Authorization" } },
-              "Allow": { "schema": { "const": "GET" } }
+              "Allow": { "schema": { "const": "GET, PATCH, DELETE" } }
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           },
@@ -623,6 +666,62 @@
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           }
+        }
+      },
+      "patch": {
+        "operationId": "updateTask",
+        "summary": "Update a task inside a permitted project. Requires portal:update.",
+        "parameters": [
+          { "$ref": "#/components/parameters/id" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateTaskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated task representation.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TaskResponse" } } }
+          },
+          "400": { "description": "Invalid request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Invalid credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "403": { "description": "Scope, geo, or origin denied", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Missing, archived, or non-member task", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Unsupported method", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": {
+            "description": "Write budget exceeded",
+            "headers": { "Retry-After": { "schema": { "type": "integer", "minimum": 1 } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": { "description": "Service unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      },
+      "delete": {
+        "operationId": "deleteTask",
+        "summary": "Archive (soft-delete) a task inside a permitted project. Requires portal:delete.",
+        "parameters": [
+          { "$ref": "#/components/parameters/id" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task archived.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeleteTaskResponse" } } }
+          },
+          "400": { "description": "Invalid id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Invalid credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "403": { "description": "Scope, geo, or origin denied", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Missing, archived, or non-member task", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Unsupported method", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": {
+            "description": "Write budget exceeded",
+            "headers": { "Retry-After": { "schema": { "type": "integer", "minimum": 1 } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": { "description": "Service unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },
@@ -838,7 +937,7 @@
               "X-Request-Id": { "schema": { "type": "string" }, "description": "Server-generated correlation id, including on 304." },
               "Cache-Control": { "schema": { "const": "private, no-store" } },
               "Vary": { "schema": { "const": "Authorization" } },
-              "Allow": { "schema": { "const": "GET" } }
+              "Allow": { "schema": { "const": "GET, POST" } }
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           },
@@ -861,6 +960,50 @@
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           }
+        }
+      },
+      "post": {
+        "operationId": "createTaskComment",
+        "summary": "Create a comment on a task inside a permitted project. Requires portal:create.",
+        "parameters": [
+          { "$ref": "#/components/parameters/id" },
+          { "$ref": "#/components/parameters/idempotencyKey" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateCommentRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created comment representation.",
+            "headers": {
+              "X-Request-Id": { "schema": { "type": "string" } },
+              "Cache-Control": { "schema": { "const": "private, no-store" } },
+              "Vary": { "schema": { "const": "Authorization" } },
+              "X-Idempotent-Replay": { "schema": { "type": "string", "enum": ["true"] } }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommentResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Invalid credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "403": { "description": "Scope, geo, or origin denied", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Missing, archived, or non-member task", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Unsupported method", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "409": { "description": "Idempotency-Key reused with different request payload", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": {
+            "description": "Write budget exceeded",
+            "headers": { "Retry-After": { "schema": { "type": "integer", "minimum": 1 } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": { "description": "Service unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }
       }
     },
@@ -2627,6 +2770,13 @@
         "in": "path",
         "required": true,
         "schema": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      },
+      "idempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+        "description": "Optional 24-hour deduplication key for POST writes."
       }
     },
     "schemas": {
@@ -2651,6 +2801,9 @@
                   "access_disabled",
                   "tool_denied",
                   "origin_denied",
+                  "geo_restricted",
+                  "project_forbidden",
+                  "idempotency_conflict",
                   "not_found",
                   "method_not_allowed",
                   "rate_limited",
@@ -2684,9 +2837,9 @@
           "label": { "type": "string" },
           "scopes": {
             "type": "array",
-            "items": { "type": "string", "enum": ["tasks:read", "portal:read"] },
+            "items": { "type": "string", "enum": ["tasks:read", "portal:read", "portal:create", "portal:update", "portal:delete"] },
             "minItems": 1,
-            "maxItems": 1
+            "maxItems": 4
           },
           "project_ids": {
             "type": "array",
@@ -2694,9 +2847,10 @@
           },
           "limits": {
             "type": "object",
-            "required": ["read_per_min"],
+            "required": ["read_per_min", "write_per_min"],
             "properties": {
-              "read_per_min": { "type": "integer", "minimum": 1 }
+              "read_per_min": { "type": "integer", "minimum": 1 },
+              "write_per_min": { "type": "integer", "minimum": 1 }
             },
             "additionalProperties": false
           },
@@ -2899,6 +3053,90 @@
           "v": { "const": 1 },
           "rid": { "type": "string" },
           "data": { "$ref": "#/components/schemas/AdminOverview" },
+          "untrusted": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "CreateTaskRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project_id", "name"],
+        "properties": {
+          "project_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "description": { "type": ["string", "null"], "maxLength": 100000 },
+          "state_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "priority": { "type": "string", "enum": ["none", "urgent", "high", "medium", "low"] },
+          "due": { "type": ["string", "null"], "format": "date" },
+          "target_date": { "type": ["string", "null"], "format": "date" },
+          "assignee_ids": { "type": "array", "maxItems": 100, "items": { "type": "integer", "minimum": 1, "maximum": 2147483647 } }
+        }
+      },
+      "UpdateTaskRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "description": { "type": ["string", "null"], "maxLength": 100000 },
+          "state_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "priority": { "type": "string", "enum": ["none", "urgent", "high", "medium", "low"] },
+          "due": { "type": ["string", "null"], "format": "date" },
+          "target_date": { "type": ["string", "null"], "format": "date" },
+          "assignee_ids": { "type": "array", "maxItems": 100, "items": { "type": "integer", "minimum": 1, "maximum": 2147483647 } }
+        }
+      },
+      "CreateCommentRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body"],
+        "properties": {
+          "body": { "type": "string", "minLength": 1, "maxLength": 50000 },
+          "parent_id": { "type": ["integer", "null"], "minimum": 1, "maximum": 2147483647 }
+        }
+      },
+      "DeleteTaskResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["v", "rid", "data", "untrusted"],
+        "properties": {
+          "v": { "const": 1 },
+          "rid": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "project_id", "archived", "archived_at"],
+            "properties": {
+              "id": { "type": "integer", "minimum": 1 },
+              "project_id": { "type": "integer", "minimum": 1 },
+              "archived": { "const": true },
+              "archived_at": { "type": "string", "format": "date-time" }
+            }
+          },
+          "untrusted": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "CommentResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["v", "rid", "data", "untrusted"],
+        "properties": {
+          "v": { "const": 1 },
+          "rid": { "type": "string" },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "work_item_id", "parent_id", "author_id", "author_name", "body", "created_at", "updated_at", "trunc"],
+            "properties": {
+              "id": { "type": "integer", "minimum": 1 },
+              "work_item_id": { "type": "integer", "minimum": 1 },
+              "parent_id": { "type": ["integer", "null"] },
+              "author_id": { "type": "integer", "minimum": 1 },
+              "author_name": { "type": "string" },
+              "body": { "type": "string" },
+              "created_at": { "type": "string" },
+              "updated_at": { "type": "string" },
+              "trunc": { "type": "boolean" }
+            }
+          },
           "untrusted": { "type": "array", "items": { "type": "string" } }
         }
       }
