@@ -1,17 +1,18 @@
 import { z } from 'zod';
 import type { ReadContext, Representation } from './auth';
-import { compact, decodeCursor, encodeCursor, fields, fingerprint, invalid, missing, project, safeUrl, text, unavailable, utcTimestamp } from './format';
+import { compact, decodeCursor, encodeCursor, fields, fingerprint, invalid, missing, parseFlexibleUtcTimestamp, project, safeUrl, text, unavailable, utcTimestamp } from './format';
 
 export const positive = z.string().regex(/^[1-9]\d*$/).refine(v => Number.isSafeInteger(Number(v)) && Number(v) <= 2147483647).transform(Number);
 const time = z.iso.datetime({ offset: true }).transform(v => new Date(v).toISOString());
 export const common = { limit: positive.refine(v => v <= 100).optional(), cursor: z.string().min(1).max(1024).optional(), fields: z.string().optional() };
 const priorities = ['none','urgent','high','medium','low'] as const;
-const taskCols = ['id','project_id','sequence','name','state_id','state','pri','due','upd','trunc'] as const;
-const detailCols = [...taskCols, 'desc','assignees','assignees_trunc','links','links_trunc','counts'] as const;
+const taskCols = ['id','project_id','sequence','name','state_id','state','pri','due','upd','parent_id','created_at','completed_at','trunc'] as const;
+const taskListCols = [...taskCols, 'assignees'] as const;
+const detailCols = ['id','project_id','sequence','name','state_id','state','pri','due','upd','trunc','desc','assignees','assignees_trunc','links','links_trunc','counts'] as const;
 export type Row = Record<string, unknown>;
 export const nested = (v: unknown): Row => (Array.isArray(v) ? v[0] : v) as Row ?? {};
 const scopeJoin = 'work_items!inner(project_id,archived,projects!inner(archived))';
-const itemSelect = 'id,project_id,sequence_id,name,priority,state_id,target_date,updated_at_ts,project_states(project_id,name),projects!inner(archived)';
+const itemSelect = 'id,project_id,sequence_id,name,priority,state_id,target_date,created_at,updated_at_ts,completed_at,parent_id,project_states(project_id,name),projects!inner(archived)';
 export function parse<T extends z.ZodType>(req: Request, schema: T): z.infer<T> {
   const entries = [...new URL(req.url).searchParams];
   if (new Set(entries.map(([k]) => k)).size !== entries.length) throw invalid();
@@ -27,8 +28,21 @@ function projectScope(c: ReadContext): 'all' | number[] {
 function mappedTask(row: Row): Row {
   const name = text(row.name), joinedState = nested(row.project_states);
   const state = text(Number(joinedState.project_id) === Number(row.project_id) ? joinedState.name : '');
-  return { id: row.id, project_id: row.project_id, sequence: row.sequence_id, name: name.value,
-    state_id: row.state_id, state: state.value, pri: priorities.includes(row.priority as typeof priorities[number]) ? row.priority : null, due: typeof row.target_date === 'string' && z.iso.date().safeParse(row.target_date).success ? row.target_date : null, upd: utcTimestamp(row.updated_at_ts), trunc: name.trunc || state.trunc };
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    sequence: row.sequence_id,
+    name: name.value,
+    state_id: row.state_id,
+    state: state.value,
+    pri: priorities.includes(row.priority as typeof priorities[number]) ? row.priority : null,
+    due: typeof row.target_date === 'string' && z.iso.date().safeParse(row.target_date).success ? row.target_date : null,
+    upd: utcTimestamp(row.updated_at_ts),
+    parent_id: typeof row.parent_id === 'number' && Number.isSafeInteger(row.parent_id) ? row.parent_id : null,
+    created_at: parseFlexibleUtcTimestamp(row.created_at),
+    completed_at: parseFlexibleUtcTimestamp(row.completed_at),
+    trunc: name.trunc || state.trunc,
+  };
 }
 export function result(data: unknown, untrusted: string[]): Representation { return { data, untrusted }; }
 export function checked<T>(r: { data: T; error: unknown }): T { if (r.error) throw unavailable(); return r.data; }
@@ -137,7 +151,7 @@ export async function tasks(c: ReadContext) {
   const q = parse(c.req, z.object({ ...common, project: positive, state: positive.optional(), priority: z.enum(priorities).optional(), due_before: z.iso.date().optional(), q: z.string().max(200).refine(v => !v.includes('\u0000')).optional(), since: time.optional() }).strict());
   await activeProject(c, q.project);
   const scope = projectScope(c);
-  const cols = fields(q.fields, taskCols);
+  const cols = fields(q.fields, q.fields === undefined ? taskCols : taskListCols);
   const info = pageInfo('tasks', q, cols, 'time', null);
   if (q.state) {
     let stateQuery = c.db.from('project_states').select('id').eq('id', q.state).eq('project_id', q.project);
@@ -155,7 +169,38 @@ export async function tasks(c: ReadContext) {
   if (q.q !== undefined) query = query.filter('name', 'imatch', literalSearch(q.q));
   if (info.after) query = query.or(`updated_at_ts.gt.${info.after[0]},and(updated_at_ts.eq.${info.after[0]},id.gt.${info.after[1]})`);
   const rows = checkedRows(await query.order('updated_at_ts').order('id').limit(info.limit + 1));
-  return page(rows, cols, info, 'tasks', r => [utcTimestamp(r.updated_at_ts), Number(r.id)], mappedTask, ['name','state']);
+  const visible = rows.slice(0, info.limit);
+  const assigneesByTask = new Map<number, { list: Array<{ id: unknown; name: string }>; trunc: boolean }>();
+  if (cols.includes('assignees') && visible.length > 0) {
+    const taskIds = visible.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+    if (taskIds.length > 0) {
+      let aQuery = c.db.from('work_item_assignees').select(`work_item_id,user_id,users(id,name),${scopeJoin}`).in('work_item_id', taskIds);
+      if (scope !== 'all') aQuery = aQuery.in('work_items.project_id', scope);
+      const aRows = checkedRows(await aQuery.eq('work_items.archived', 0).eq('work_items.projects.archived', 0).order('id'));
+      for (const a of aRows) {
+        const wid = Number(a.work_item_id);
+        const entry = assigneesByTask.get(wid) ?? { list: [], trunc: false };
+        if (entry.list.length >= 100) {
+          entry.trunc = true;
+        } else {
+          const uname = text(nested(a.users).name);
+          entry.trunc ||= uname.trunc;
+          entry.list.push({ id: a.user_id, name: uname.value });
+        }
+        assigneesByTask.set(wid, entry);
+      }
+    }
+  }
+  return page(rows, cols, info, 'tasks', r => [utcTimestamp(r.updated_at_ts), Number(r.id)], r => {
+    const base = mappedTask(r);
+    if (!cols.includes('assignees')) return base;
+    const assigned = assigneesByTask.get(Number(r.id));
+    return {
+      ...base,
+      assignees: assigned ? assigned.list : [],
+      trunc: Boolean(base.trunc) || Boolean(assigned?.trunc),
+    };
+  }, ['name','state','assignees']);
 }
 export async function task(c: ReadContext) {
   const taskId = id(c.params.id);
@@ -191,6 +236,10 @@ const actions = ['created','edited','state_changed','assigned','unassigned','com
 export function safeHistory(action: unknown, value: unknown): string | null {
   if (typeof value !== 'string') return null;
   if (['assigned','unassigned','state_changed'].includes(String(action)) && /^[1-9]\d{0,9}$/.test(value) && Number(value) <= 2147483647) return value;
+  if (String(action) === 'edited') {
+    const match = /^target_date:(\d{4}-\d{2}-\d{2})?$/.exec(value);
+    if (match && (!match[1] || z.iso.date().safeParse(match[1]).success)) return value;
+  }
   // All free-written edit, comment, link and unknown values are deliberately discarded.
   return null;
 }

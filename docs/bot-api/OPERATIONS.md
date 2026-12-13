@@ -292,6 +292,34 @@ released. Database outage cannot guarantee durable audit; only sanitized
 request-id/error-code metadata is emitted operationally. No database messages or
 stacks reach callers.
 
+## KPI & Timesheet Endpoints (`portal:read`)
+
+- `GET /api/bot/v1/timesheets?start=YYYY-MM-DD&end=YYYY-MM-DD[&user_id=N]` returns
+  paginated clock-in and clock-out sessions (`clocked_in_at`, `clocked_out_at`,
+  `duration_seconds`, `overtime_seconds`, `edited_by_name`, `edited_at`) plus
+  user schedule metadata (`schedule_pht_start`, `schedule_pht_end`,
+  `approved_hours_per_week`, `start_date`) scoped by reporting-tree visibility
+  (max 62-day window).
+- `GET /api/bot/v1/kpi/snapshot?start=YYYY-MM-DD&end=YYYY-MM-DD[&projects=1,2][&user_ids=1,2]`
+  returns one compact read-only snapshot combining visible `members`,
+  `attendance_weeks` (`records` + approved `overtime_grants`), `timesheets`,
+  `projects` (with `states`), and open + window-active `tasks` (including
+  `original_due`, `completed_at`, `parent_id`, `assignees`, safe `links`,
+  non-assignee `send_backs`, and up to 5 `latest_comments` per task). Both
+  endpoints exclude pay rates, payment details, dates of birth, personal emails,
+  Drive URLs, and credentials.
+- `GET /api/bot/v1/tasks` also returns `parent_id`, `created_at`, and
+  `completed_at` by default, and accepts opt-in `assignees` inside `fields=`.
+  `GET /api/bot/v1/tasks/{id}/activity` exposes `target_date:YYYY-MM-DD` on
+  `edited` events alongside approved numeric identifiers.
+
+Example:
+
+```sh
+curl -H "Authorization: Bearer <credential>" \
+  "https://portal.romega-solutions.com/api/bot/v1/kpi/snapshot?start=2026-12-01&end=2026-12-10"
+```
+
 The maintainer owns manual retention: run explicit `cleanup` periodically to
 remove rate windows older than two days and audit older than 90 days. This
 command is never run automatically by tests or a remote scheduler. Audit is
