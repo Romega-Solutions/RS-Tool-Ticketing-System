@@ -17,6 +17,8 @@ const PHASE1_PATHS = [
 const PHASE2_PATHS = [
   '/dashboard',
   '/attendance',
+  '/timesheets',
+  '/kpi/snapshot',
   '/time-approvals',
   '/weekly-reports',
   '/recruiting/candidates',
@@ -130,12 +132,13 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
     expect(contract.paths['/api/bot/v1/tasks/{id}/comments'].post.responses['201']).toBeDefined();
     expect(contract.paths['/api/bot/v1/tasks/{id}/comments'].post.responses['409']).toBeDefined();
 
-    for (const name of ['MeResponse', 'TaskResponse', 'ListResponse', 'DashboardResponse', 'AdminOverviewResponse', 'DeleteTaskResponse', 'CommentResponse']) {
+    for (const name of ['MeResponse', 'TaskResponse', 'ListResponse', 'DashboardResponse', 'AdminOverviewResponse', 'KpiSnapshotResponse', 'DeleteTaskResponse', 'CommentResponse']) {
       expect(contract.components.schemas[name].required).toEqual(['v', 'rid', 'data', 'untrusted']);
       expect(contract.components.schemas[name].additionalProperties).toBe(false);
     }
     expect(contract.components.schemas.DashboardResponse.properties.data.$ref).toBe('#/components/schemas/Dashboard');
     expect(contract.components.schemas.AdminOverviewResponse.properties.data.$ref).toBe('#/components/schemas/AdminOverview');
+    expect(contract.components.schemas.KpiSnapshotResponse.properties.data.$ref).toBe('#/components/schemas/KpiSnapshot');
     expect(contract.components.schemas.Error.required).toEqual(['ok', 'rid', 'error']);
 
     const meAccount = contract.components.schemas.Me.properties.account;
@@ -181,11 +184,24 @@ describe('Phase 2 read-only OpenAPI & route contract (20 endpoints)', () => {
     expect(hasParam(contract.paths['/api/bot/v1/admin/overview'].get.parameters, 'fields')).toBe(true);
     expect(hasParam(contract.paths['/api/bot/v1/admin/overview'].get.parameters, 'If-None-Match')).toBe(true);
 
+    expect(contract.paths['/api/bot/v1/kpi/snapshot'].get.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/KpiSnapshotResponse');
+    expect(Object.keys(contract.components.schemas.KpiSnapshot.properties)).toEqual([
+      'window', 'members', 'attendance_weeks', 'timesheets', 'projects', 'tasks', 'trunc',
+    ]);
+    for (const paramName of ['start', 'end', 'projects', 'user_ids', 'fields', 'If-None-Match']) {
+      expect(hasParam(contract.paths['/api/bot/v1/kpi/snapshot'].get.parameters, paramName)).toBe(true);
+    }
+
     const phase2ListSpecs: Array<{ path: string; params: string[]; cols: string[] }> = [
       {
         path: '/api/bot/v1/attendance',
         params: ['limit', 'cursor', 'fields', 'week', 'month', 'If-None-Match'],
         cols: ['user_id', 'name', 'team', 'role', 'member_code', 'week_start', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'notes', 'submitted_at', 'edited_at', 'edited_by_name', 'timesheet_seconds_total', 'allowance_seconds', 'open_clocked_in_at', 'trunc'],
+      },
+      {
+        path: '/api/bot/v1/timesheets',
+        params: ['limit', 'cursor', 'fields', 'start', 'end', 'user_id', 'If-None-Match'],
+        cols: ['id', 'user_id', 'name', 'team', 'role', 'date', 'clocked_in_at', 'clocked_out_at', 'duration_seconds', 'overtime_seconds', 'edited_by_name', 'edited_at', 'schedule_pht_start', 'schedule_pht_end', 'approved_hours_per_week', 'start_date', 'trunc'],
       },
       {
         path: '/api/bot/v1/time-approvals',

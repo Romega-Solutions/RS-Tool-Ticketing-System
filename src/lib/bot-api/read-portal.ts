@@ -1695,3 +1695,589 @@ export async function adminOverview(c: ReadContext): Promise<Representation> {
     cols.filter(col => (adminOverviewUntrusted as readonly string[]).includes(col)),
   );
 }
+
+// ─── 14. GET /api/bot/v1/timesheets & 15. GET /api/bot/v1/kpi/snapshot ──────
+
+const MAX_KPI_WINDOW_DAYS = 62;
+const DAY_MS = 86_400_000;
+const idCsvSchema = z.string().regex(/^[1-9]\d*(,[1-9]\d*)*$/).max(200);
+
+function parseValidatedDateRange(start: string, end: string, maxDays = MAX_KPI_WINDOW_DAYS): { start: string; end: string } {
+  const startMs = Date.parse(`${start}T00:00:00Z`);
+  const endMs = Date.parse(`${end}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) throw invalid();
+  const inclusiveDays = Math.floor((endMs - startMs) / DAY_MS) + 1;
+  if (inclusiveDays > maxDays) throw invalid();
+  return { start, end };
+}
+
+function parseCsvIds(raw: string | undefined, maxCount: number): number[] | null {
+  if (raw === undefined) return null;
+  const parsed = new Set<number>();
+  for (const part of raw.split(',')) {
+    const n = Number(part);
+    if (!Number.isSafeInteger(n) || n <= 0 || n > 2147483647) throw invalid();
+    parsed.add(n);
+  }
+  if (parsed.size > maxCount) throw invalid();
+  return [...parsed].sort((a, b) => a - b);
+}
+
+function listMondaysInRange(start: string, end: string): string[] {
+  const endMonday = mondayOfYmd(end);
+  const mondays: string[] = [];
+  for (let cur = mondayOfYmd(start); cur <= endMonday; cur = addDaysYmd(cur, 7)) {
+    mondays.push(cur);
+  }
+  return mondays;
+}
+
+const timesheetCols = [
+  'id', 'user_id', 'name', 'team', 'role', 'date',
+  'clocked_in_at', 'clocked_out_at', 'duration_seconds', 'overtime_seconds',
+  'edited_by_name', 'edited_at',
+  'schedule_pht_start', 'schedule_pht_end', 'approved_hours_per_week', 'start_date', 'trunc',
+] as const;
+
+const timesheetUntrusted = ['name', 'team', 'edited_by_name'] as const;
+
+export async function timesheets(c: ReadContext): Promise<Representation> {
+  const vis = requirePortal(c);
+  const q = parse(
+    c.req,
+    z.object({
+      ...common,
+      start: ymdSchema,
+      end: ymdSchema,
+      user_id: positive.optional(),
+    }).strict(),
+  );
+
+  parseValidatedDateRange(q.start, q.end);
+  const visibleUserIds = await vis.loadVisibleAttendanceUserIds();
+  const userById = new Map<number, Row>();
+
+  return runPagedList({
+    c,
+    resource: 'timesheets',
+    q,
+    allCols: timesheetCols,
+    untrustedCols: timesheetUntrusted,
+    context: { start: q.start, end: q.end, user_id: q.user_id ?? null, visibleUserIds },
+    fetchRows: async info => {
+      if (visibleUserIds !== 'all' && visibleUserIds.length === 0) return [];
+      if (q.user_id != null && visibleUserIds !== 'all' && !visibleUserIds.includes(q.user_id)) return [];
+
+      let userQuery = c.db
+        .from('users')
+        .select('id,name,team,role,approved_hours_per_week,schedule_pht_start,schedule_pht_end,start_date')
+        .eq('is_active', 1);
+      if (q.user_id != null) userQuery = userQuery.eq('id', q.user_id);
+      else if (visibleUserIds !== 'all') userQuery = userQuery.in('id', visibleUserIds);
+
+      const activeUsers = checkedRows(await userQuery.order('id'));
+      for (const u of activeUsers) userById.set(Number(u.id), u);
+      if (userById.size === 0) return [];
+
+      let tsQuery = c.db
+        .from('timesheets')
+        .select('id,user_id,date,clocked_in_at,clocked_out_at,duration_seconds,overtime_seconds,edited_by,edited_at')
+        .in('user_id', [...userById.keys()])
+        .gte('date', q.start)
+        .lte('date', q.end);
+      if (info.after) tsQuery = tsQuery.gt('id', info.after[0]);
+
+      return checkedRows(await tsQuery.order('id').limit(info.limit + 1));
+    },
+    getRowId: r => Number(r.id),
+    mapRows: async rows => {
+      if (rows.length === 0) return [];
+      const editorNames = await lookupUserNames(c, rows.map(r => r.edited_by));
+
+      return rows.map(r => {
+        const uid = Number(r.user_id);
+        const u = userById.get(uid) ?? {};
+        const state: TruncState = { trunc: false };
+        const editedByName = r.edited_by != null
+          ? cleanOptText(editorNames.get(Number(r.edited_by)) ?? null, 1500, state)
+          : null;
+
+        return {
+          id: Number(r.id),
+          user_id: uid,
+          name: cleanReqText(u.name, 1500, state),
+          team: cleanOptText(u.team, 1500, state),
+          role: normalizeRole(u.role),
+          date: r.date ?? null,
+          clocked_in_at: parseFlexibleUtcTimestamp(r.clocked_in_at),
+          clocked_out_at: parseFlexibleUtcTimestamp(r.clocked_out_at),
+          duration_seconds: r.duration_seconds ?? null,
+          overtime_seconds: r.overtime_seconds ?? null,
+          edited_by_name: editedByName,
+          edited_at: parseFlexibleUtcTimestamp(r.edited_at),
+          schedule_pht_start: typeof u.schedule_pht_start === 'string' ? u.schedule_pht_start : null,
+          schedule_pht_end: typeof u.schedule_pht_end === 'string' ? u.schedule_pht_end : null,
+          approved_hours_per_week:
+            typeof u.approved_hours_per_week === 'number' && u.approved_hours_per_week > 0
+              ? u.approved_hours_per_week
+              : 15,
+          start_date: typeof u.start_date === 'string' ? u.start_date : null,
+          trunc: state.trunc,
+        };
+      });
+    },
+  });
+}
+
+const kpiSnapshotCols = [
+  'window',
+  'members',
+  'attendance_weeks',
+  'timesheets',
+  'projects',
+  'tasks',
+  'trunc',
+] as const;
+
+const kpiSnapshotUntrusted = [
+  'members',
+  'attendance_weeks',
+  'timesheets',
+  'projects',
+  'tasks',
+] as const;
+
+function intersectProjectScope(baseScope: 'all' | number[], requested: number[] | null): 'all' | number[] {
+  if (requested === null) return baseScope;
+  if (baseScope === 'all') return requested;
+  const allowed = new Set(baseScope);
+  return requested.filter(id => allowed.has(id));
+}
+
+function extractTargetDateFromActivity(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const match = /^target_date:(\d{4}-\d{2}-\d{2})$/.exec(value);
+  return match && isValidYmd(match[1]) ? match[1] : null;
+}
+
+function deriveOriginalDueDate(activityRows: Row[], currentDue: string | null): string | null {
+  for (const row of activityRows) {
+    if (row.action !== 'edited') continue;
+    const fromDate = extractTargetDateFromActivity(row.from_value);
+    if (fromDate) return fromDate;
+  }
+  return currentDue;
+}
+
+function isWithinTimestampWindow(raw: unknown, utcStartIso: string, utcEndIso: string): boolean {
+  const ts = parseFlexibleUtcTimestamp(raw);
+  return ts !== null && ts >= utcStartIso && ts <= utcEndIso;
+}
+
+export async function kpiSnapshot(c: ReadContext): Promise<Representation> {
+  const vis = requirePortal(c);
+  const q = parse(
+    c.req,
+    z.object({
+      start: ymdSchema,
+      end: ymdSchema,
+      projects: idCsvSchema.optional(),
+      user_ids: idCsvSchema.optional(),
+      fields: z.string().optional(),
+    }).strict(),
+  );
+
+  parseValidatedDateRange(q.start, q.end);
+  const cols = fields(q.fields, kpiSnapshotCols);
+  const requestedProjects = parseCsvIds(q.projects, 50);
+  const requestedUsers = parseCsvIds(q.user_ids, 100);
+  const projectScope = intersectProjectScope(vis.visibleProjectIds, requestedProjects);
+
+  const needsAttendanceOrMembers =
+    cols.includes('members') || cols.includes('attendance_weeks') || cols.includes('timesheets');
+  const needsProjectsOrTasks = cols.includes('projects') || cols.includes('tasks');
+
+  const state: TruncState = { trunc: false };
+  let membersOut: Row[] = [];
+  let memberIds: number[] = [];
+  let membersTrunc = false;
+
+  if (needsAttendanceOrMembers) {
+    const visibleAttendance = await vis.loadVisibleAttendanceUserIds();
+    const userScope = intersectProjectScope(visibleAttendance, requestedUsers);
+    if (userScope === 'all' || userScope.length > 0) {
+      let memberQuery = c.db
+        .from('users')
+        .select('id,name,team,role,job_title,start_date,approved_hours_per_week,schedule_pht_start,schedule_pht_end')
+        .eq('is_active', 1);
+      if (userScope !== 'all') memberQuery = memberQuery.in('id', userScope);
+      const rawMembers = checkedRows(await memberQuery.order('id').limit(201));
+      membersTrunc = rawMembers.length > 200;
+      const memberSlice = rawMembers.slice(0, 200);
+      memberIds = memberSlice.map(u => Number(u.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+      membersOut = memberSlice.map(u => ({
+        id: Number(u.id),
+        name: cleanReqText(u.name, 1500, state),
+        team: cleanOptText(u.team, 1500, state),
+        role: normalizeRole(u.role),
+        job_title: cleanOptText(u.job_title, 1500, state),
+        start_date: typeof u.start_date === 'string' ? u.start_date : null,
+        approved_hours_per_week:
+          typeof u.approved_hours_per_week === 'number' && u.approved_hours_per_week > 0
+            ? u.approved_hours_per_week
+            : 15,
+        schedule_pht_start: typeof u.schedule_pht_start === 'string' ? u.schedule_pht_start : null,
+        schedule_pht_end: typeof u.schedule_pht_end === 'string' ? u.schedule_pht_end : null,
+      }));
+    }
+  }
+
+  const mondays = listMondaysInRange(q.start, q.end);
+
+  const fetchTimesheetsInRange = async (): Promise<{ rows: Row[]; trunc: boolean }> => {
+    if (!cols.includes('timesheets') || memberIds.length === 0) return { rows: [], trunc: false };
+    const collected: Row[] = [];
+    for (let from = 0; collected.length < 2001; from += 1000) {
+      const pageRows = checkedRows(
+        await c.db
+          .from('timesheets')
+          .select('id,user_id,date,clocked_in_at,clocked_out_at,duration_seconds,overtime_seconds,edited_by,edited_at')
+          .in('user_id', memberIds)
+          .gte('date', q.start)
+          .lte('date', q.end)
+          .order('date')
+          .order('clocked_in_at')
+          .order('id')
+          .range(from, Math.min(from + 999, 2000)),
+      );
+      collected.push(...pageRows);
+      if (pageRows.length < 1000 || collected.length >= 2001) break;
+    }
+    return { rows: collected.slice(0, 2000), trunc: collected.length > 2000 };
+  };
+
+  const fetchProjectsAndStates = async (): Promise<{ projects: Row[]; states: Row[]; trunc: boolean }> => {
+    if (!needsProjectsOrTasks || (projectScope !== 'all' && projectScope.length === 0)) {
+      return { projects: [], states: [], trunc: false };
+    }
+    let projQuery = c.db.from('projects').select('id,identifier,slug,name').eq('archived', 0);
+    if (projectScope !== 'all') projQuery = projQuery.in('id', projectScope);
+    const rawProjects = checkedRows(await projQuery.order('id').limit(201));
+    const trunc = rawProjects.length > 200;
+    const activeProjs = rawProjects.slice(0, 200);
+    const pids = activeProjs.map(p => Number(p.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+    if (pids.length === 0) return { projects: [], states: [], trunc };
+    const stateRows = checkedRows(
+      await c.db
+        .from('project_states')
+        .select('id,project_id,name,group,sequence')
+        .in('project_id', pids)
+        .order('sequence')
+        .order('id'),
+    );
+    return { projects: activeProjs, states: stateRows, trunc };
+  };
+
+  const [attRows, otRows, tsResult, projResult] = await Promise.all([
+    cols.includes('attendance_weeks') && memberIds.length > 0 && mondays.length > 0
+      ? c.db
+          .from('attendance')
+          .select('id,user_id,week_start,monday_status,tuesday_status,wednesday_status,thursday_status,friday_status,saturday_status,sunday_status,notes,submitted_at,edited_by,edited_at')
+          .in('user_id', memberIds)
+          .in('week_start', mondays)
+          .order('user_id')
+          .order('week_start')
+          .then(checkedRows)
+      : Promise.resolve([] as Row[]),
+    cols.includes('attendance_weeks') && memberIds.length > 0 && mondays.length > 0
+      ? c.db
+          .from('overtime_requests')
+          .select('user_id,week_start,granted_seconds')
+          .in('user_id', memberIds)
+          .in('week_start', mondays)
+          .eq('status', 'approved')
+          .then(checkedRows)
+      : Promise.resolve([] as Row[]),
+    fetchTimesheetsInRange(),
+    fetchProjectsAndStates(),
+  ]);
+
+  const editorNameIds: unknown[] = [
+    ...attRows.map(r => r.edited_by),
+    ...tsResult.rows.map(r => r.edited_by),
+  ];
+
+  const statesByProject = new Map<number, Row[]>();
+  const stateById = new Map<number, { projectId: number; name: string; group: string | null }>();
+  for (const st of projResult.states) {
+    const pid = Number(st.project_id);
+    const sid = Number(st.id);
+    const list = statesByProject.get(pid) ?? [];
+    list.push({
+      id: sid,
+      name: cleanReqText(st.name, 200, state),
+      group: typeof st.group === 'string' ? st.group : null,
+      order: st.sequence ?? 0,
+    });
+    statesByProject.set(pid, list);
+    stateById.set(sid, { projectId: pid, name: String(st.name ?? ''), group: typeof st.group === 'string' ? st.group : null });
+  }
+
+  const projectsOut = cols.includes('projects')
+    ? projResult.projects.map(p => {
+        const pid = Number(p.id);
+        return {
+          id: pid,
+          identifier: cleanOptText(p.identifier, 64, state),
+          slug: typeof p.slug === 'string' ? cleanOptText(p.slug, 128, state) : null,
+          name: cleanReqText(p.name, 1500, state),
+          states: statesByProject.get(pid) ?? [],
+        };
+      })
+    : [];
+
+  let tasksTrunc = false;
+  let matchedTaskRows: Row[] = [];
+  let assigneeRows: Row[] = [];
+  let linkRows: Row[] = [];
+  let activityRows: Row[] = [];
+  let commentRows: Row[] = [];
+
+  const activeProjectIds = projResult.projects.map(p => Number(p.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+  if (cols.includes('tasks') && activeProjectIds.length > 0) {
+    const rawTasks = checkedRows(
+      await c.db
+        .from('bot_api_work_items')
+        .select('id,project_id,sequence_id,name,priority,state_id,target_date,created_at,updated_at_ts,completed_at,parent_id')
+        .in('project_id', activeProjectIds)
+        .eq('archived', 0)
+        .order('updated_at_ts', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(501),
+    );
+    if (rawTasks.length > 500) tasksTrunc = true;
+
+    const utcStartMargin = `${addDaysYmd(q.start, -1)}T00:00:00.000000Z`;
+    const utcEndMargin = `${addDaysYmd(q.end, 1)}T23:59:59.999999Z`;
+    const filtered = rawTasks.slice(0, 500).filter(row => {
+      const st = row.state_id != null ? stateById.get(Number(row.state_id)) : undefined;
+      const group = (st && st.projectId === Number(row.project_id) ? st.group ?? '' : '').toLowerCase();
+      const isOpen = group !== 'completed' && group !== 'cancelled';
+      if (isOpen) return true;
+      return (
+        isWithinTimestampWindow(row.completed_at, utcStartMargin, utcEndMargin) ||
+        isWithinTimestampWindow(row.updated_at_ts, utcStartMargin, utcEndMargin) ||
+        isWithinTimestampWindow(row.created_at, utcStartMargin, utcEndMargin)
+      );
+    });
+    if (filtered.length > 300) tasksTrunc = true;
+    matchedTaskRows = filtered.slice(0, 300);
+
+    const taskIds = matchedTaskRows.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+    if (taskIds.length > 0) {
+      [assigneeRows, linkRows, activityRows, commentRows] = await Promise.all([
+        c.db
+          .from('work_item_assignees')
+          .select('work_item_id,user_id,users(id,name)')
+          .in('work_item_id', taskIds)
+          .order('id')
+          .then(checkedRows),
+        c.db
+          .from('work_item_links')
+          .select('work_item_id,title,url')
+          .in('work_item_id', taskIds)
+          .order('id')
+          .then(checkedRows),
+        c.db
+          .from('work_item_activity')
+          .select('work_item_id,actor_id,action,from_value,to_value,created_at')
+          .in('work_item_id', taskIds)
+          .order('created_at', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(3000)
+          .then(checkedRows),
+        c.db
+          .from('work_item_comments')
+          .select('id,work_item_id,author_id,body,created_at,deleted_at')
+          .in('work_item_id', taskIds)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1500)
+          .then(checkedRows),
+      ]);
+
+      for (const act of activityRows) editorNameIds.push(act.actor_id);
+      for (const cmt of commentRows) editorNameIds.push(cmt.author_id);
+    }
+  }
+
+  const userNameMap = await lookupUserNames(c, editorNameIds);
+
+  const attendanceOut = cols.includes('attendance_weeks')
+    ? {
+        records: attRows.map(r => ({
+          id: Number(r.id),
+          user_id: Number(r.user_id),
+          week_start: r.week_start ?? null,
+          monday: r.monday_status ?? null,
+          tuesday: r.tuesday_status ?? null,
+          wednesday: r.wednesday_status ?? null,
+          thursday: r.thursday_status ?? null,
+          friday: r.friday_status ?? null,
+          saturday: r.saturday_status ?? null,
+          sunday: r.sunday_status ?? null,
+          notes: cleanOptText(r.notes, 1500, state),
+          submitted_at: parseFlexibleUtcTimestamp(r.submitted_at),
+          edited_at: parseFlexibleUtcTimestamp(r.edited_at),
+          edited_by_name: r.edited_by != null
+            ? cleanOptText(userNameMap.get(Number(r.edited_by)) ?? null, 1500, state)
+            : null,
+        })),
+        overtime_grants: otRows.map(g => ({
+          user_id: Number(g.user_id),
+          week_start: g.week_start ?? null,
+          granted_seconds: Number(g.granted_seconds ?? 0),
+        })),
+      }
+    : { records: [], overtime_grants: [] };
+
+  const timesheetsOut = cols.includes('timesheets')
+    ? tsResult.rows.map(r => ({
+        id: Number(r.id),
+        user_id: Number(r.user_id),
+        date: r.date ?? null,
+        clocked_in_at: parseFlexibleUtcTimestamp(r.clocked_in_at),
+        clocked_out_at: parseFlexibleUtcTimestamp(r.clocked_out_at),
+        duration_seconds: r.duration_seconds ?? null,
+        overtime_seconds: r.overtime_seconds ?? null,
+        edited_by_name: r.edited_by != null
+          ? cleanOptText(userNameMap.get(Number(r.edited_by)) ?? null, 1500, state)
+          : null,
+        edited_at: parseFlexibleUtcTimestamp(r.edited_at),
+      }))
+    : [];
+
+  const assigneesByTask = new Map<number, Array<{ id: number; name: string }>>();
+  for (const row of assigneeRows) {
+    const wid = Number(row.work_item_id);
+    const list = assigneesByTask.get(wid) ?? [];
+    list.push({
+      id: Number(row.user_id),
+      name: cleanReqText(nested(row.users).name, 200, state),
+    });
+    assigneesByTask.set(wid, list);
+  }
+
+  const linksByTask = new Map<number, Array<[string, string]>>();
+  for (const link of linkRows) {
+    const url = safeUrl(link.url);
+    if (!url) continue;
+    const wid = Number(link.work_item_id);
+    const list = linksByTask.get(wid) ?? [];
+    if (list.length < 50) {
+      list.push([cleanReqText(link.title, 300, state), url]);
+      linksByTask.set(wid, list);
+    }
+  }
+
+  const activityByTask = new Map<number, Row[]>();
+  for (const act of activityRows) {
+    const wid = Number(act.work_item_id);
+    const list = activityByTask.get(wid) ?? [];
+    list.push(act);
+    activityByTask.set(wid, list);
+  }
+  for (const list of activityByTask.values()) {
+    list.sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')));
+  }
+
+  const commentsByTask = new Map<number, Row[]>();
+  for (const cmt of commentRows) {
+    if (cmt.deleted_at) continue;
+    const wid = Number(cmt.work_item_id);
+    const list = commentsByTask.get(wid) ?? [];
+    list.push(cmt);
+    commentsByTask.set(wid, list);
+  }
+  for (const list of commentsByTask.values()) {
+    list.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')) || Number(b.id) - Number(a.id));
+  }
+
+  const tasksOut = matchedTaskRows.map(row => {
+    const tid = Number(row.id);
+    const pid = Number(row.project_id);
+    const st = row.state_id != null ? stateById.get(Number(row.state_id)) : undefined;
+    const sameProjectState = st && st.projectId === pid ? st : undefined;
+    const due = typeof row.target_date === 'string' && isValidYmd(row.target_date) ? row.target_date : null;
+    const taskAssignees = assigneesByTask.get(tid) ?? [];
+    const assigneeIdSet = new Set(taskAssignees.map(a => a.id));
+    const taskActs = activityByTask.get(tid) ?? [];
+    const sendBacks: Array<{ at: string | null; actor_id: number | null; actor_name: string | null }> = [];
+    for (const act of taskActs) {
+      if (act.action !== 'state_changed') continue;
+      const fromSt = stateById.get(Number(act.from_value));
+      const toSt = stateById.get(Number(act.to_value));
+      const actorId = act.actor_id != null ? Number(act.actor_id) : null;
+      if (
+        fromSt?.projectId === pid &&
+        toSt?.projectId === pid &&
+        fromSt.name.trim().toLowerCase() === 'in review' &&
+        toSt.name.trim().toLowerCase() === 'in progress' &&
+        (actorId === null || !assigneeIdSet.has(actorId))
+      ) {
+        sendBacks.push({
+          at: parseFlexibleUtcTimestamp(act.created_at),
+          actor_id: actorId,
+          actor_name: actorId != null ? cleanOptText(userNameMap.get(actorId) ?? null, 200, state) : null,
+        });
+      }
+    }
+    const latestComments = (commentsByTask.get(tid) ?? []).slice(0, 5).map(cmt => {
+      const authorId = cmt.author_id != null ? Number(cmt.author_id) : null;
+      return {
+        id: Number(cmt.id),
+        author_id: authorId,
+        author_name: authorId != null ? cleanOptText(userNameMap.get(authorId) ?? null, 200, state) : null,
+        created_at: parseFlexibleUtcTimestamp(cmt.created_at),
+        body: cleanReqText(cmt.body, 600, state),
+      };
+    });
+
+    return {
+      id: tid,
+      project_id: pid,
+      sequence: Number(row.sequence_id),
+      name: cleanReqText(row.name, 500, state),
+      state_id: row.state_id != null ? Number(row.state_id) : null,
+      state: cleanReqText(sameProjectState?.name ?? '', 200, state),
+      state_group: sameProjectState?.group ?? null,
+      pri: typeof row.priority === 'string' ? row.priority : null,
+      due,
+      original_due: deriveOriginalDueDate(taskActs, due),
+      created_at: parseFlexibleUtcTimestamp(row.created_at),
+      updated_at: parseFlexibleUtcTimestamp(row.updated_at_ts),
+      completed_at: parseFlexibleUtcTimestamp(row.completed_at),
+      parent_id: typeof row.parent_id === 'number' && Number.isSafeInteger(row.parent_id) ? row.parent_id : null,
+      assignees: taskAssignees,
+      links: linksByTask.get(tid) ?? [],
+      send_backs: sendBacks,
+      latest_comments: latestComments,
+    };
+  });
+
+  const fullPayload = {
+    window: { start: q.start, end: q.end },
+    members: membersOut,
+    attendance_weeks: attendanceOut,
+    timesheets: timesheetsOut,
+    projects: projectsOut,
+    tasks: tasksOut,
+    trunc: state.trunc || membersTrunc || tsResult.trunc || projResult.trunc || tasksTrunc,
+  };
+
+  return result(
+    project(fullPayload, cols),
+    cols.filter(col => (kpiSnapshotUntrusted as readonly string[]).includes(col)),
+  );
+}
