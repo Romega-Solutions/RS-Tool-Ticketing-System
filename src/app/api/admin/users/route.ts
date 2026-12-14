@@ -132,7 +132,7 @@ const getCachedUserRows = unstable_cache(
     const admin = createAdminClient();
     const { data, error } = await admin
       .from('users')
-      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, location, start_date, end_date, end_date_auto_renew, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
       .order('name');
     if (error) throw new Error(`getCachedUserRows: ${error.message}`);
     return data ?? [];
@@ -160,8 +160,10 @@ export const GET = noStoreRoute(async () => {
     apiAccessEnabled: Boolean(u.api_access_enabled ?? true),
     toolAccess:    readToolAccess(u.tool_access),
     dateOfBirth:   u.date_of_birth ?? null,
+    location:      u.location ?? null,
     startDate:     u.start_date ?? null,
     endDate:       u.end_date ?? null,
+    endDateAutoRenew: Boolean(u.end_date_auto_renew ?? false),
     driveUrl:      u.drive_url ?? null,
     approvedHoursPerWeek: u.approved_hours_per_week == null ? 15 : Number(u.approved_hours_per_week),
     schedulePhtStart: u.schedule_pht_start ?? null,
@@ -195,12 +197,16 @@ export const POST = noStoreRoute(async (req: Request) => {
     memberCode?: unknown;
     hourlyRateUsd?: number | string | null;
     dateOfBirth?: string | null;
+    location?: unknown;
     startDate?: string | null;
     endDate?: string | null;
+    endDateAutoRenew?: unknown;
     driveUrl?: string | null;
     approvedHoursPerWeek?: number | string | null;
     schedulePhtStart?: string | null;
     schedulePhtEnd?: string | null;
+    apiAccessEnabled?: unknown;
+    toolAccess?: unknown;
   };
 
   const jobTitleParsed = parseTextField(body.jobTitle, 'Job title');
@@ -225,7 +231,26 @@ export const POST = noStoreRoute(async (req: Request) => {
 
   const driveRaw = parseTextField(body.driveUrl, 'Google Drive link');
   if (!driveRaw.ok) return NextResponse.json({ error: driveRaw.error }, { status: 400 });
-  if (!driveRaw.value) return NextResponse.json({ error: 'Google Drive link is required' }, { status: 400 });
+
+  const locationParsed = parseTextField(body.location, 'Location');
+  if (!locationParsed.ok) return NextResponse.json({ error: locationParsed.error }, { status: 400 });
+  if (locationParsed.value.length > 200) return NextResponse.json({ error: 'Location is too long' }, { status: 400 });
+
+  if (body.endDateAutoRenew !== undefined && typeof body.endDateAutoRenew !== 'boolean') {
+    return NextResponse.json({ error: 'endDateAutoRenew must be a boolean' }, { status: 400 });
+  }
+  const endDateAutoRenew = body.endDateAutoRenew === true;
+
+  if (body.apiAccessEnabled !== undefined && typeof body.apiAccessEnabled !== 'boolean') {
+    return NextResponse.json({ error: 'apiAccessEnabled must be a boolean' }, { status: 400 });
+  }
+  const apiAccessEnabled = body.apiAccessEnabled === undefined ? true : body.apiAccessEnabled;
+
+  let customToolAccess: string[] | null = null;
+  if (body.toolAccess !== undefined) {
+    customToolAccess = parseToolAccess(body.toolAccess);
+    if (!customToolAccess) return NextResponse.json({ error: 'toolAccess must be an array of valid tool keys' }, { status: 400 });
+  }
 
   const rate = parseHourlyRate(body.hourlyRateUsd);
   if (!rate.ok) return NextResponse.json({ error: rate.error }, { status: 400 });
@@ -233,7 +258,7 @@ export const POST = noStoreRoute(async (req: Request) => {
   if (!dob.ok) return NextResponse.json({ error: `Date of birth: ${dob.error}` }, { status: 400 });
   const start = parseDate(body.startDate);
   if (!start.ok) return NextResponse.json({ error: `Start date: ${start.error}` }, { status: 400 });
-  const end = parseDate(body.endDate);
+  const end = endDateAutoRenew ? { ok: true as const, value: null } : parseDate(body.endDate);
   if (!end.ok) return NextResponse.json({ error: `End date: ${end.error}` }, { status: 400 });
   const drive = parseDriveUrl(driveRaw.value);
   if (!drive.ok) return NextResponse.json({ error: drive.error }, { status: 400 });
@@ -263,10 +288,11 @@ export const POST = noStoreRoute(async (req: Request) => {
   const username = usernameParsed.value.toLowerCase();
   const role     = roleParsed.value || 'ic';
   const team     = teamParsed.value || null;
+  const location = locationParsed.value || null;
   const memberCode = memberCodeParsed.value || null;
   const jobTitle = jobTitleParsed.value || null;
-  // Default Access: pre-fill tool access from role + department (admin tweaks after).
-  const autoToolAccess = defaultToolAccess(normalizeRole(role), team);
+  // Default Access: pre-fill tool access from role + department unless admin explicitly set tools.
+  const resolvedToolAccess = customToolAccess ?? defaultToolAccess(normalizeRole(role), team);
 
   if (!email || !password || !name || !username) {
     return NextResponse.json(
@@ -351,18 +377,21 @@ export const POST = noStoreRoute(async (req: Request) => {
         member_code: memberCode,
         hourly_rate_usd: rate.value,
         date_of_birth: dob.value,
+        location,
         start_date:    start.value,
         end_date:      end.value,
+        end_date_auto_renew: endDateAutoRenew,
         drive_url:     drive.value,
         approved_hours_per_week: approvedHours.value,
         schedule_pht_start: phtStart.value,
         schedule_pht_end:   phtEnd.value,
-        tool_access:   autoToolAccess,
+        api_access_enabled: apiAccessEnabled,
+        tool_access:   resolvedToolAccess,
         is_active:  1,
         created_at: now,
         updated_at: now,
       })
-      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+      .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, location, start_date, end_date, end_date_auto_renew, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
       .single();
 
     if (dbErr) throw new Error(dbErr.message);
@@ -395,8 +424,10 @@ export const POST = noStoreRoute(async (req: Request) => {
         apiAccessEnabled: Boolean(inserted.api_access_enabled ?? true),
         toolAccess:    readToolAccess(inserted.tool_access),
         dateOfBirth:   inserted.date_of_birth ?? null,
+        location:      inserted.location ?? null,
         startDate:     inserted.start_date ?? null,
         endDate:       inserted.end_date ?? null,
+        endDateAutoRenew: Boolean(inserted.end_date_auto_renew ?? false),
         driveUrl:      inserted.drive_url ?? null,
         approvedHoursPerWeek: inserted.approved_hours_per_week == null ? 15 : Number(inserted.approved_hours_per_week),
         schedulePhtStart: inserted.schedule_pht_start ?? null,
@@ -430,12 +461,14 @@ export const PATCH = noStoreRoute(async (req: Request) => {
     role?: string;
     isActive?: number;
     team?: string | null;
+    location?: string | null;
     memberCode?: string | null;
     hourlyRateUsd?: number | string | null;
     toolAccess?: string[];
     dateOfBirth?: string | null;
     startDate?: string | null;
     endDate?: string | null;
+    endDateAutoRenew?: boolean;
     driveUrl?: string | null;
     approvedHoursPerWeek?: number | string | null;
     schedulePhtStart?: string | null;
@@ -516,6 +549,12 @@ export const PATCH = noStoreRoute(async (req: Request) => {
     if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
     updates.team = parsed.value || null;
   }
+  if (body.location !== undefined) {
+    const parsed = parseTextField(body.location, 'Location');
+    if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+    if (parsed.value.length > 200) return NextResponse.json({ error: 'Location is too long' }, { status: 400 });
+    updates.location = parsed.value || null;
+  }
   if (body.memberCode !== undefined) {
     const parsed = parseTextField(body.memberCode, 'Member code');
     if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
@@ -537,10 +576,22 @@ export const PATCH = noStoreRoute(async (req: Request) => {
     if (!d.ok) return NextResponse.json({ error: `Start date: ${d.error}` }, { status: 400 });
     updates.start_date = d.value;
   }
-  if (body.endDate !== undefined) {
+  if (body.endDateAutoRenew !== undefined) {
+    if (typeof body.endDateAutoRenew !== 'boolean') {
+      return NextResponse.json({ error: 'endDateAutoRenew must be a boolean' }, { status: 400 });
+    }
+    updates.end_date_auto_renew = body.endDateAutoRenew;
+    if (body.endDateAutoRenew) {
+      updates.end_date = null;
+    }
+  }
+  if (body.endDate !== undefined && body.endDateAutoRenew !== true) {
     const d = parseDate(body.endDate);
     if (!d.ok) return NextResponse.json({ error: `End date: ${d.error}` }, { status: 400 });
     updates.end_date = d.value;
+    if (d.value !== null && body.endDateAutoRenew === undefined) {
+      updates.end_date_auto_renew = false;
+    }
   }
   if (body.driveUrl !== undefined) {
     const u = parseDriveUrl(body.driveUrl);
@@ -572,7 +623,7 @@ export const PATCH = noStoreRoute(async (req: Request) => {
   const admin = createAdminClient();
   const { data: before, error: beforeErr } = await admin
     .from('users')
-    .select('role, is_active, tool_access, name, username, email, job_title, team, member_code, hourly_rate_usd, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end')
+    .select('role, is_active, tool_access, name, username, email, job_title, team, location, member_code, hourly_rate_usd, date_of_birth, start_date, end_date, end_date_auto_renew, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end')
     .eq('id', body.id)
     .maybeSingle();
 
@@ -641,7 +692,7 @@ export const PATCH = noStoreRoute(async (req: Request) => {
 
   const { data: updated, error: updatedErr } = await admin
     .from('users')
-    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, start_date, end_date, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
+    .select('id, username, name, email, role, team, job_title, member_code, hourly_rate_usd, is_active, api_access_enabled, tool_access, date_of_birth, location, start_date, end_date, end_date_auto_renew, drive_url, approved_hours_per_week, schedule_pht_start, schedule_pht_end, setup_email_sent_at')
     .eq('id', body.id)
     .maybeSingle();
 
@@ -743,8 +794,10 @@ export const PATCH = noStoreRoute(async (req: Request) => {
       apiAccessEnabled: Boolean(updated.api_access_enabled ?? true),
       toolAccess:    readToolAccess(updated.tool_access),
       dateOfBirth:   updated.date_of_birth ?? null,
+      location:      updated.location ?? null,
       startDate:     updated.start_date ?? null,
       endDate:       updated.end_date ?? null,
+      endDateAutoRenew: Boolean(updated.end_date_auto_renew ?? false),
       driveUrl:      updated.drive_url ?? null,
       approvedHoursPerWeek: updated.approved_hours_per_week == null ? 15 : Number(updated.approved_hours_per_week),
       schedulePhtStart: updated.schedule_pht_start ?? null,

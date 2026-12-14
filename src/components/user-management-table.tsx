@@ -1,19 +1,60 @@
 'use client';
 
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { ChevronDown, Pencil, X, Loader2, UserPlus, Eye, EyeOff, Users, UserMinus, RotateCcw, FileText, ArrowUp, ArrowDown, ChevronsUpDown, SlidersHorizontal, Mail, MailCheck, Filter } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronsUpDown,
+  Eye,
+  FileText,
+  Filter,
+  Loader2,
+  Mail,
+  MailCheck,
+  Pencil,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import { manilaToday, sowBadge, isSowEnding } from '@/lib/sow-alerts';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { SendSetupEmailDialog, type SetupEmailTarget } from '@/components/send-setup-email-dialog';
+import { PersonAvatar } from '@/components/person-avatar';
+import { ToolAccessPopover } from '@/components/tool-access-popover';
+import {
+  MODAL_INPUT_CLS,
+  UserProfileFormSections,
+  type ProfileFormValues,
+} from '@/components/user-profile-modal-sections';
 import { createClient } from '@/lib/supabase/client';
-import { roleDisplayLabel, normalizeRole } from '@/lib/rbac';
-import { formatPhtRange, pacificRange } from '@/lib/schedule';
+import {
+  defaultToolAccess,
+  normalizeRole,
+  roleDisplayLabel,
+  type GateableToolKey,
+} from '@/lib/rbac';
+import { formatPhtRange12h, pacificRange } from '@/lib/schedule';
 import { usePersistedJson } from '@/lib/use-persisted-json';
-import { DEPARTMENTS } from '@/lib/departments';
 import { photoError } from '@/lib/user-photo';
+import { directUpload } from '@/lib/direct-upload-client';
+import type { DirectUploadReceipt, DirectUploadTicket } from '@/lib/direct-upload';
 import { changeView } from '@/app/actions/view-actions';
+
+export type UserDocumentItem = {
+  id: number;
+  userId: number;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+};
 
 export type UserRow = {
   id: number;
@@ -29,9 +70,12 @@ export type UserRow = {
   apiAccessEnabled: boolean;
   toolAccess: string[];
   dateOfBirth: string | null;
+  location: string | null;
   startDate: string | null;
   endDate: string | null;
+  endDateAutoRenew: boolean;
   driveUrl: string | null;
+  documents: UserDocumentItem[];
   approvedHoursPerWeek: number;
   schedulePhtStart: string | null;
   schedulePhtEnd: string | null;
@@ -43,8 +87,6 @@ export type UserRow = {
   isHidden: boolean; // hidden from the org chart
 };
 
-// Selectable roles (stored value is the lowercase string; the dropdown shows the
-// proper display label via roleDisplayLabel). 'founder' = Admin access.
 const ROLE_OPTIONS = ['intern', 'ic', 'lead', 'admin', 'founder'];
 
 const ROLE_BADGE: Record<string, string> = {
@@ -58,50 +100,61 @@ const ROLE_BADGE: Record<string, string> = {
   ic:      'bg-(--rs-neutral-grey-100) text-(--rs-neutral-grey-600) border-(--rs-neutral-grey-200)',
 };
 
-type EditState = {
-  name: string; username: string; email: string; jobTitle: string;
-  role: string; isActive: boolean; apiAccessEnabled: boolean; revokeKeysOnDisable: boolean;
-  team: string; memberCode: string; hourlyRateUsd: string;
-  dateOfBirth: string; startDate: string; endDate: string; driveUrl: string;
-  approvedHoursPerWeek: string; schedulePhtStart: string; schedulePhtEnd: string;
-  reportsToUserId: string; alsoReportsToUserIds: number[]; isHidden: boolean;
+type EditState = ProfileFormValues & {
+  isActive: boolean;
+  revokeKeysOnDisable: boolean;
 };
 
-type NewUserForm = {
-  email: string;
+type NewUserForm = ProfileFormValues & {
   password: string;
-  name: string;
-  username: string;
-  role: string;
-  team: string;
-  jobTitle: string;
-  memberCode: string;
-  hourlyRateUsd: string;
-  dateOfBirth: string;
-  startDate: string;
-  endDate: string;
-  driveUrl: string;
-  approvedHoursPerWeek: string;
-  schedulePhtStart: string;
-  schedulePhtEnd: string;
   sendSetupEmail: boolean;
-  reportsToUserId: string;
-  alsoReportsToUserIds: number[];
-  isHidden: boolean;
+  toolAccess: GateableToolKey[];
+  toolAccessCustomized: boolean;
 };
 
 const EMPTY_FORM: NewUserForm = {
-  email: '', password: '', name: '', username: '', role: 'ic', team: '', jobTitle: '', memberCode: '', hourlyRateUsd: '',
-  dateOfBirth: '', startDate: '', endDate: '', driveUrl: '',
-  approvedHoursPerWeek: '15', schedulePhtStart: '', schedulePhtEnd: '',
+  email: '',
+  password: '',
+  name: '',
+  username: '',
+  role: 'ic',
+  team: '',
+  jobTitle: '',
+  memberCode: '',
+  hourlyRateUsd: '',
+  dateOfBirth: '',
+  location: '',
+  startDate: '',
+  endDate: '',
+  endDateAutoRenew: false,
+  driveUrl: '',
+  approvedHoursPerWeek: '15',
+  schedulePhtStart: '',
+  schedulePhtEnd: '',
+  apiAccessEnabled: true,
   sendSetupEmail: false,
   reportsToUserId: '',
   alsoReportsToUserIds: [],
   isHidden: false,
+  toolAccess: [],
+  toolAccessCustomized: false,
 };
 
 // ── Column sorting ───────────────────────────────────────────────────────────
-type SortKey = 'name' | 'role' | 'team' | 'dateOfBirth' | 'startDate' | 'endDate' | 'memberCode' | 'hourlyRateUsd' | 'isActive' | 'apiAccessEnabled' | 'approvedHoursPerWeek';
+type SortKey =
+  | 'name'
+  | 'role'
+  | 'team'
+  | 'email'
+  | 'location'
+  | 'dateOfBirth'
+  | 'startDate'
+  | 'endDate'
+  | 'memberCode'
+  | 'hourlyRateUsd'
+  | 'isActive'
+  | 'apiAccessEnabled'
+  | 'approvedHoursPerWeek';
 type SortDir = 'asc' | 'desc';
 
 function compareUsers(a: UserRow, b: UserRow, key: SortKey): number {
@@ -109,50 +162,85 @@ function compareUsers(a: UserRow, b: UserRow, key: SortKey): number {
   if (key === 'approvedHoursPerWeek') return a.approvedHoursPerWeek - b.approvedHoursPerWeek;
   if (key === 'isActive') return (a.isActive ? 1 : 0) - (b.isActive ? 1 : 0);
   if (key === 'apiAccessEnabled') return (a.apiAccessEnabled ? 1 : 0) - (b.apiAccessEnabled ? 1 : 0);
+  if (key === 'endDate') {
+    const av = a.endDateAutoRenew ? '9999-12-31' : (a.endDate ?? '');
+    const bv = b.endDateAutoRenew ? '9999-12-31' : (b.endDate ?? '');
+    if (!av && bv) return 1;
+    if (av && !bv) return -1;
+    return av.localeCompare(bv);
+  }
   const av = (a[key] ?? '') as string;
   const bv = (b[key] ?? '') as string;
-  // Empty values sort last in ascending order.
   if (!av && bv) return 1;
   if (av && !bv) return -1;
   return av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-// ── Column show/hide ─────────────────────────────────────────────────────────
-// Optional columns the admin can toggle. Name + Actions are always shown. The
-// chosen set persists per-browser (matches the existing taskPanelWidth pattern).
-type ColKey = 'role' | 'team' | 'approvedHoursPerWeek' | 'schedulePht' | 'schedulePst'
-  | 'isActive' | 'apiAccessEnabled' | 'dateOfBirth' | 'startDate' | 'endDate' | 'driveUrl' | 'memberCode' | 'hourlyRateUsd';
-const COLUMNS: { key: ColKey; label: string }[] = [
-  { key: 'role',                 label: 'Role' },
-  { key: 'team',                 label: 'Department' },
-  { key: 'approvedHoursPerWeek', label: 'Approved Hours' },
-  { key: 'schedulePht',          label: 'Schedule PHT' },
-  { key: 'schedulePst',          label: 'Schedule PST' },
-  { key: 'isActive',             label: 'Active' },
-  { key: 'apiAccessEnabled',     label: 'AI API' },
-  { key: 'dateOfBirth',          label: 'Birth Date' },
-  { key: 'startDate',            label: 'Start Date' },
-  { key: 'endDate',              label: 'End Date' },
-  { key: 'driveUrl',             label: 'File' },
-  { key: 'memberCode',           label: 'Member Code' },
-  { key: 'hourlyRateUsd',        label: 'Rate (USD/hr)' },
-];
-// Default keeps the table compact (the "avoid overcrowding" goal).
-const DEFAULT_VISIBLE: ColKey[] = ['role', 'team', 'approvedHoursPerWeek', 'isActive'];
-const COLS_KEY = 'usersTableColumns:v1';
+// ── Column show/hide (grouped alphabetically into PROFILE & WORK PROFILE) ────
+export type ColKey =
+  | 'dateOfBirth'
+  | 'email'
+  | 'file'
+  | 'location'
+  | 'memberCode'
+  | 'apiAccessEnabled'
+  | 'approvedHoursPerWeek'
+  | 'team'
+  | 'endDate'
+  | 'hourlyRateUsd'
+  | 'reportsTo'
+  | 'role'
+  | 'schedule'
+  | 'startDate'
+  | 'isActive'
+  | 'toolAccess';
 
-// ── Filters (role / team / active) ──────────────────────────────────────────
-// Mirrors the column show/hide persistence pattern. Active defaults to
-// 'active' so removed users are hidden until an admin opts in to see them.
+export const PROFILE_COLUMNS: ReadonlyArray<{ key: ColKey; label: string }> = [
+  { key: 'dateOfBirth', label: 'Date of Birth' },
+  { key: 'email',       label: 'Email' },
+  { key: 'file',        label: 'File' },
+  { key: 'location',    label: 'Location' },
+  { key: 'memberCode',  label: 'Member Code' },
+];
+
+export const WORK_PROFILE_COLUMNS: ReadonlyArray<{ key: ColKey; label: string }> = [
+  { key: 'apiAccessEnabled',     label: 'AI API' },
+  { key: 'approvedHoursPerWeek', label: 'Approved Hours' },
+  { key: 'team',                 label: 'Department' },
+  { key: 'endDate',              label: 'End Date' },
+  { key: 'hourlyRateUsd',        label: 'Hourly Rate' },
+  { key: 'reportsTo',            label: 'Reports To' },
+  { key: 'role',                 label: 'Role' },
+  { key: 'schedule',             label: 'Schedule' },
+  { key: 'startDate',            label: 'Start Date' },
+  { key: 'isActive',             label: 'Status' },
+  { key: 'toolAccess',           label: 'Tool Access' },
+];
+
+const ALL_COLUMNS = [...PROFILE_COLUMNS, ...WORK_PROFILE_COLUMNS];
+
+// Default columns checked in the spec & mockups.
+export const DEFAULT_VISIBLE_COLS: ColKey[] = [
+  'role',
+  'team',
+  'approvedHoursPerWeek',
+  'schedule',
+  'endDate',
+  'toolAccess',
+  'isActive',
+];
+const COLS_KEY = 'usersTableColumns:v2';
+
+// ── Filters (role / team / active / sowEnding) ───────────────────────────────
 type ActiveFilter = 'all' | 'active' | 'inactive';
 const NO_TEAM = '__no_team__';
 const FILTERS_KEY = 'usersTableFilters:v1';
 type PersistedFilters = { roles: string[]; teams: string[]; active: ActiveFilter; sowEnding?: boolean };
 const DEFAULT_FILTERS: PersistedFilters = { roles: [], teams: [], active: 'active', sowEnding: false };
 
-const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string');
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const parseCols = (stored: unknown): ColKey[] =>
-  isStringArray(stored) ? stored.filter((k): k is ColKey => COLUMNS.some(c => c.key === k)) : DEFAULT_VISIBLE;
+  isStringArray(stored) ? stored.filter((k): k is ColKey => ALL_COLUMNS.some((c) => c.key === k)) : DEFAULT_VISIBLE_COLS;
 const parseFilters = (stored: unknown): PersistedFilters => {
   const s = (stored ?? {}) as Partial<Record<keyof PersistedFilters, unknown>>;
   return {
@@ -183,7 +271,6 @@ function formatUsd(value: number | null): string {
   return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-// 'YYYY-MM-DD' → 'Jan 5, 2026' (falls back to the raw value if unparseable).
 function fmtDate(value: string | null): string {
   if (!value) return '';
   const d = new Date(value + 'T00:00:00');
@@ -191,8 +278,6 @@ function fmtDate(value: string | null): string {
   return d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
-// ISO timestamp → short 'Jan 5' (PHT) for the "setup email sent" badge. Fixed
-// timezone so the server (UTC on Vercel) and browser render the same text.
 function fmtSent(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -200,23 +285,21 @@ function fmtSent(iso: string | null): string {
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'Asia/Manila' });
 }
 
-// Derived PST/PDT range label for a PHT window, or '—'.
 function pstLabel(start: string | null, end: string | null): { range: string; zone: string } | null {
   return pacificRange(start, end);
 }
 
-// Client-side mirror of the PATCH /api/admin/users validation rules so errors
-// surface in the editor dialog before submit (dates YYYY-MM-DD, http(s) drive
-// URL, rate ≥ 0, approved hours 1–60). Returns an error string, or null if valid.
 function validateEditForm(f: EditState): string | null {
   if (!f.name.trim()) return 'Full name is required';
-  if (!/^[a-z0-9_.-]{2,64}$/.test(f.username.trim().toLowerCase())) return 'Username must be 2–64 chars: letters, numbers, _ . -';
+  if (!/^[a-z0-9_.-]{2,64}$/.test(f.username.trim().toLowerCase())) {
+    return 'Username must be 2–64 chars: letters, numbers, _ . -';
+  }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email.trim())) return 'Enter a valid email address';
   const dateRe = /^\d{4}-\d{2}-\d{2}$/;
   const dateChecks: [string, string][] = [
     ['Date of birth', f.dateOfBirth],
     ['Start date', f.startDate],
-    ['End date', f.endDate],
+    ...(f.endDateAutoRenew ? [] : ([['End date', f.endDate]] as [string, string][])),
   ];
   for (const [label, value] of dateChecks) {
     if (value.trim() && !dateRe.test(value.trim())) return `${label} must be YYYY-MM-DD`;
@@ -261,8 +344,10 @@ function normalizeRealtimeUserPatch(raw: Record<string, unknown>): Partial<UserR
     patch.toolAccess = raw.tool_access.filter((v): v is string => typeof v === 'string');
   }
   if ('date_of_birth' in raw) patch.dateOfBirth = (raw.date_of_birth as string | null) ?? null;
+  if ('location' in raw) patch.location = (raw.location as string | null) ?? null;
   if ('start_date' in raw) patch.startDate = (raw.start_date as string | null) ?? null;
   if ('end_date' in raw) patch.endDate = (raw.end_date as string | null) ?? null;
+  if ('end_date_auto_renew' in raw) patch.endDateAutoRenew = Boolean(raw.end_date_auto_renew ?? false);
   if ('drive_url' in raw) patch.driveUrl = (raw.drive_url as string | null) ?? null;
   if ('approved_hours_per_week' in raw) {
     patch.approvedHoursPerWeek = raw.approved_hours_per_week == null ? 15 : Number(raw.approved_hours_per_week);
@@ -289,9 +374,12 @@ function normalizeRealtimeUserInsert(raw: Record<string, unknown>): UserRow {
     apiAccessEnabled: patch.apiAccessEnabled ?? true,
     toolAccess: patch.toolAccess ?? [],
     dateOfBirth: patch.dateOfBirth ?? null,
+    location: patch.location ?? null,
     startDate: patch.startDate ?? null,
     endDate: patch.endDate ?? null,
+    endDateAutoRenew: patch.endDateAutoRenew ?? false,
     driveUrl: patch.driveUrl ?? null,
+    documents: [],
     approvedHoursPerWeek: patch.approvedHoursPerWeek ?? 15,
     schedulePhtStart: patch.schedulePhtStart ?? null,
     schedulePhtEnd: patch.schedulePhtEnd ?? null,
@@ -330,17 +418,19 @@ export function UserManagementTable({
   const [pendingRemove, setPendingRemove] = useState<UserRow | null>(null);
   const [togglingActive, setTogglingActive] = useState(false);
 
-  // Profile popup (clicking a name)
+  // Profile modal (clicking a name or Edit pencil)
   const [profileUser, setProfileUser] = useState<UserRow | null>(null);
 
-  // Account-setup email dialog (per-user "Send setup email" / "Resend")
+  // Account-setup email dialog
   const [setupEmailUser, setSetupEmailUser] = useState<SetupEmailTarget | null>(null);
   const markSetupSent = (userId: number, sentAt: string) =>
-    setUserList(prev => prev.map(u => u.id === userId ? { ...u, setupEmailSentAt: sentAt } : u));
+    setUserList((prev) => prev.map((u) => (u.id === userId ? { ...u, setupEmailSentAt: sentAt } : u)));
 
-  // Column show/hide, persisted in localStorage. The server and hydration
-  // render use DEFAULT_VISIBLE; the stored set applies right after.
-  const [storedCols, setStoredCols] = usePersistedJson(COLS_KEY, DEFAULT_VISIBLE, parseCols);
+  // Search box
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Column show/hide, persisted in localStorage.
+  const [storedCols, setStoredCols] = usePersistedJson(COLS_KEY, DEFAULT_VISIBLE_COLS, parseCols);
   const visibleCols = useMemo(() => new Set(storedCols), [storedCols]);
   const [colsMenuOpen, setColsMenuOpen] = useState(false);
   const toggleCol = (key: ColKey) => {
@@ -350,8 +440,7 @@ export function UserManagementTable({
   };
   const show = (key: ColKey) => visibleCols.has(key);
 
-  // Filters (role / team / active), persisted like the columns above — falls
-  // back to DEFAULT_FILTERS (active-only) when nothing is persisted yet.
+  // Filters (role / team / active / sowEnding)
   const [storedFilters, setStoredFilters] = usePersistedJson(FILTERS_KEY, DEFAULT_FILTERS, parseFilters);
   const filterRoles = useMemo(() => new Set(storedFilters.roles), [storedFilters]);
   const filterTeams = useMemo(() => new Set(storedFilters.teams), [storedFilters]);
@@ -361,7 +450,6 @@ export function UserManagementTable({
   const persistFilters = (roles: Set<string>, teams: Set<string>, active: ActiveFilter, sowEnding = filterSowEnding) =>
     setStoredFilters({ roles: [...roles], teams: [...teams], active, sowEnding });
   const toggleFilterSowEnding = () => persistFilters(filterRoles, filterTeams, filterActive, !filterSowEnding);
-  // Manila "today" for the SOW badge/filter (same zone the alert cron uses).
   const sowToday = useMemo(() => manilaToday(), []);
   const toggleFilterRole = (role: string) => {
     const next = new Set(filterRoles);
@@ -376,21 +464,27 @@ export function UserManagementTable({
   const setFilterActivePersisted = (active: ActiveFilter) => persistFilters(filterRoles, filterTeams, active);
   const clearFilters = () => persistFilters(new Set(), new Set(), 'all', false);
 
-  // Distinct roles/teams actually present in the data, for the filter menu.
   const availableRoles = useMemo(
-    () => Array.from(new Set(userList.map(u => u.role))).sort((a, b) => roleDisplayLabel(a).localeCompare(roleDisplayLabel(b))),
+    () => Array.from(new Set(userList.map((u) => u.role))).sort((a, b) => roleDisplayLabel(a).localeCompare(roleDisplayLabel(b))),
     [userList],
   );
   const availableTeams = useMemo(
-    () => Array.from(new Set(userList.map(u => u.team || NO_TEAM))).sort((a, b) => {
-      if (a === NO_TEAM) return 1;
-      if (b === NO_TEAM) return -1;
-      return a.localeCompare(b);
-    }),
+    () =>
+      Array.from(new Set(userList.map((u) => u.team || NO_TEAM))).sort((a, b) => {
+        if (a === NO_TEAM) return 1;
+        if (b === NO_TEAM) return -1;
+        return a.localeCompare(b);
+      }),
     [userList],
   );
   const activeFilterCount =
     filterRoles.size + filterTeams.size + (filterActive !== 'all' ? 1 : 0) + (filterSowEnding ? 1 : 0);
+
+  const userNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const u of userList) map.set(u.id, u.name);
+    return map;
+  }, [userList]);
 
   useEffect(() => {
     const supabase = createClient();
@@ -402,8 +496,8 @@ export function UserManagementTable({
         (payload) => {
           if (payload.eventType === 'INSERT') {
             const newUser = normalizeRealtimeUserInsert((payload.new ?? {}) as Record<string, unknown>);
-            setUserList(prev => {
-              if (prev.some(u => u.id === newUser.id)) return prev;
+            setUserList((prev) => {
+              if (prev.some((u) => u.id === newUser.id)) return prev;
               return [...prev, newUser].sort((a, b) => a.name.localeCompare(b.name));
             });
             setLiveAlert(`${newUser.name || 'Someone'} just joined!`);
@@ -414,10 +508,10 @@ export function UserManagementTable({
             const updatedPatch = normalizeRealtimeUserPatch(raw);
             const targetId = updatedPatch.id;
             if (targetId != null) {
-              setUserList(prev => prev.map(u => u.id === targetId ? { ...u, ...updatedPatch } : u));
+              setUserList((prev) => prev.map((u) => (u.id === targetId ? { ...u, ...updatedPatch } : u)));
             }
           }
-        }
+        },
       )
       .subscribe();
 
@@ -427,51 +521,223 @@ export function UserManagementTable({
     };
   }, []);
 
-  // Edit existing user — the editor lives inside the profile dialog (profileUser).
-  const [editForm, setEditForm]     = useState<EditState>({ name: '', username: '', email: '', jobTitle: '', role: '', isActive: true, apiAccessEnabled: true, revokeKeysOnDisable: false, team: '', memberCode: '', hourlyRateUsd: '', dateOfBirth: '', startDate: '', endDate: '', driveUrl: '', approvedHoursPerWeek: '15', schedulePhtStart: '', schedulePhtEnd: '', reportsToUserId: '', alsoReportsToUserIds: [], isHidden: false });
-  // Photo picked in Add / Edit — only uploaded when the dialog is saved.
+  // Edit existing user state
+  const [editForm, setEditForm] = useState<EditState>({
+    name: '',
+    username: '',
+    email: '',
+    jobTitle: '',
+    role: 'ic',
+    isActive: true,
+    apiAccessEnabled: true,
+    revokeKeysOnDisable: false,
+    team: '',
+    memberCode: '',
+    hourlyRateUsd: '',
+    dateOfBirth: '',
+    location: '',
+    startDate: '',
+    endDate: '',
+    endDateAutoRenew: false,
+    driveUrl: '',
+    approvedHoursPerWeek: '15',
+    schedulePhtStart: '',
+    schedulePhtEnd: '',
+    reportsToUserId: '',
+    alsoReportsToUserIds: [],
+    isHidden: false,
+  });
   const [pendingPhoto, setPendingPhoto] = useState<File | null>(null);
   const pendingPhotoPreview = useMemo(() => (pendingPhoto ? URL.createObjectURL(pendingPhoto) : null), [pendingPhoto]);
   useEffect(() => () => { if (pendingPhotoPreview) URL.revokeObjectURL(pendingPhotoPreview); }, [pendingPhotoPreview]);
-  const [saving, setSaving]         = useState(false);
-  const [error, setError]           = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
-  // Column sorting (asc/desc, toggled from the header)
+  // Document upload / remove state (edit mode + create mode)
+  const [uploadingDocs, setUploadingDocs] = useState(false);
+  const [removingDocId, setRemovingDocId] = useState<number | null>(null);
+  const [docError, setDocError] = useState('');
+  const [pendingCreateFiles, setPendingCreateFiles] = useState<File[]>([]);
+
+  // Column sorting
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({ key: 'name', dir: 'asc' });
   const toggleSort = (key: SortKey) =>
-    setSort(s => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'asc' }));
+    setSort((s) => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'asc' }));
+
   const filteredUsers = useMemo(() => {
-    return userList.filter(u => {
+    const q = searchQuery.trim().toLowerCase();
+    return userList.filter((u) => {
       if (filterActive === 'active' && !u.isActive) return false;
       if (filterActive === 'inactive' && u.isActive) return false;
       if (filterRoles.size > 0 && !filterRoles.has(u.role)) return false;
       if (filterTeams.size > 0 && !filterTeams.has(u.team || NO_TEAM)) return false;
-      if (filterSowEnding && !isSowEnding(u.endDate, sowToday)) return false;
+      if (filterSowEnding && (u.endDateAutoRenew || !isSowEnding(u.endDate, sowToday))) return false;
+      if (q) {
+        const haystack = [
+          u.name,
+          u.username,
+          u.email,
+          u.team ?? '',
+          roleDisplayLabel(u.role),
+          u.location ?? '',
+          u.memberCode ?? '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       return true;
     });
-  }, [userList, filterActive, filterRoles, filterTeams, filterSowEnding, sowToday]);
+  }, [userList, filterActive, filterRoles, filterTeams, filterSowEnding, sowToday, searchQuery]);
+
   const sortedUsers = useMemo(() => {
     const dirMul = sort.dir === 'asc' ? 1 : -1;
     return [...filteredUsers].sort((a, b) => {
-      // Removed (inactive) users always sink to the very bottom — they keep their
-      // grayed-out row but never sort in among the active users.
       if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
       return compareUsers(a, b, sort.key) * dirMul;
     });
   }, [filteredUsers, sort]);
 
-  // Create new user
-  const [showCreate, setShowCreate]       = useState(false);
-  const [newForm, setNewForm]             = useState<NewUserForm>(EMPTY_FORM);
-  const [showPassword, setShowPassword]   = useState(false);
-  const [creating, setCreating]           = useState(false);
-  const [createError, setCreateError]     = useState('');
+  // Create new user modal state
+  const [showCreate, setShowCreate] = useState(false);
+  const [newForm, setNewForm] = useState<NewUserForm>(EMPTY_FORM);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
 
-  // Open the profile dialog as an editor — seeds editForm from the row.
+  // Auto-save Tool Access (shared by table cell popover and Edit modal popover)
+  const updateUserToolAccess = async (user: UserRow, nextTools: GateableToolKey[]): Promise<void> => {
+    const prevTools = user.toolAccess;
+    setUserList((list) => list.map((u) => (u.id === user.id ? { ...u, toolAccess: nextTools } : u)));
+    setProfileUser((p) => (p && p.id === user.id ? { ...p, toolAccess: nextTools } : p));
+
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: user.id, toolAccess: nextTools }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { user?: Partial<UserRow>; error?: string };
+      if (!res.ok || !data.user) {
+        setUserList((list) => list.map((u) => (u.id === user.id ? { ...u, toolAccess: prevTools } : u)));
+        setProfileUser((p) => (p && p.id === user.id ? { ...p, toolAccess: prevTools } : p));
+        throw new Error(data.error ?? `Failed to update ${user.name}'s tool access`);
+      }
+      const authoritative = data.user.toolAccess ?? nextTools;
+      setUserList((list) => list.map((u) => (u.id === user.id ? { ...u, toolAccess: authoritative } : u)));
+      setProfileUser((p) => (p && p.id === user.id ? { ...p, toolAccess: authoritative } : p));
+    } catch (err) {
+      setUserList((list) => list.map((u) => (u.id === user.id ? { ...u, toolAccess: prevTools } : u)));
+      setProfileUser((p) => (p && p.id === user.id ? { ...p, toolAccess: prevTools } : p));
+      throw err instanceof Error ? err : new Error('Request failed');
+    }
+  };
+
+  // Document upload via direct signed URLs
+  const uploadUserDocuments = async (userId: number, files: File[]): Promise<UserDocumentItem[]> => {
+    const added: UserDocumentItem[] = [];
+    for (const file of files) {
+      let recordedDoc: UserDocumentItem | null = null;
+      await directUpload({
+        file,
+        policy: 'user_document',
+        prepare: async (meta) => {
+          const res = await fetch(`/api/admin/users/${userId}/documents`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'prepare',
+              fileName: meta.name,
+              size: meta.size,
+              type: meta.type,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { ticket?: DirectUploadTicket; error?: string };
+          if (!res.ok || !data.ticket) return { ok: false, error: data.error ?? 'Could not start upload' };
+          return { ok: true, data: data.ticket };
+        },
+        record: async (receipt: DirectUploadReceipt) => {
+          const res = await fetch(`/api/admin/users/${userId}/documents`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'record', ...receipt }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { document?: UserDocumentItem; error?: string };
+          if (!res.ok || !data.document) return { ok: false, error: data.error ?? 'Could not save document' };
+          recordedDoc = data.document;
+          return { ok: true };
+        },
+      });
+      if (recordedDoc) added.push(recordedDoc);
+    }
+    return added;
+  };
+
+  const handleEditAddFiles = async (files: File[]) => {
+    if (!profileUser) return;
+    const userId = profileUser.id;
+    setUploadingDocs(true);
+    setDocError('');
+    try {
+      const added = await uploadUserDocuments(userId, files);
+      if (added.length) {
+        setUserList((prev) =>
+          prev.map((u) => (u.id === userId ? { ...u, documents: [...added, ...u.documents] } : u)),
+        );
+        setProfileUser((p) => (p && p.id === userId ? { ...p, documents: [...added, ...p.documents] } : p));
+      }
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Document upload failed');
+    } finally {
+      setUploadingDocs(false);
+    }
+  };
+
+  const handleRemoveDocument = async (doc: UserDocumentItem) => {
+    if (!profileUser) return;
+    const userId = profileUser.id;
+    setRemovingDocId(doc.id);
+    setDocError('');
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/documents/${doc.id}`, { method: 'DELETE' });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setDocError(data.error ?? 'Failed to remove document');
+        return;
+      }
+      setUserList((prev) =>
+        prev.map((u) => (u.id === userId ? { ...u, documents: u.documents.filter((d) => d.id !== doc.id) } : u)),
+      );
+      setProfileUser((p) =>
+        p && p.id === userId ? { ...p, documents: p.documents.filter((d) => d.id !== doc.id) } : p,
+      );
+    } catch {
+      setDocError('Failed to remove document');
+    } finally {
+      setRemovingDocId(null);
+    }
+  };
+
+  const handleOpenDocument = async (doc: UserDocumentItem) => {
+    setDocError('');
+    try {
+      const res = await fetch(`/api/admin/users/${doc.userId}/documents/${doc.id}`);
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        setDocError(data.error ?? 'Could not open document');
+        return;
+      }
+      window.open(data.url, '_blank', 'noopener,noreferrer');
+    } catch {
+      setDocError('Could not open document');
+    }
+  };
+
+  // Open Edit User Profile modal
   const openProfile = (user: UserRow) => {
     setProfileUser(user);
     setPendingPhoto(null);
     setError('');
+    setDocError('');
     setEditForm({
       name: user.name,
       username: user.username,
@@ -485,8 +751,10 @@ export function UserManagementTable({
       memberCode: user.memberCode ?? '',
       hourlyRateUsd: user.hourlyRateUsd != null ? String(user.hourlyRateUsd) : '',
       dateOfBirth: user.dateOfBirth ?? '',
+      location: user.location ?? '',
       startDate: user.startDate ?? '',
       endDate: user.endDate ?? '',
+      endDateAutoRenew: Boolean(user.endDateAutoRenew),
       driveUrl: user.driveUrl ?? '',
       approvedHoursPerWeek: String(user.approvedHoursPerWeek ?? 15),
       schedulePhtStart: user.schedulePhtStart ?? '',
@@ -496,10 +764,12 @@ export function UserManagementTable({
       isHidden: user.isHidden,
     });
   };
-  const closeProfile = () => { setProfileUser(null); setError(''); };
+  const closeProfile = () => {
+    setProfileUser(null);
+    setError('');
+    setDocError('');
+  };
 
-  // Save the editable profile dialog → PATCH /api/admin/users (which already
-  // accepts every one of these fields). Validates client-side first.
   const saveProfile = async () => {
     if (!profileUser) return;
     const invalid = validateEditForm(editForm);
@@ -512,30 +782,32 @@ export function UserManagementTable({
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id:            userId,
-          name:          editForm.name.trim(),
-          username:      editForm.username.trim().toLowerCase(),
-          email:         editForm.email.trim().toLowerCase(),
-          jobTitle:      editForm.jobTitle.trim() || null,
-          role:          editForm.role,
-          isActive:      editForm.isActive ? 1 : 0,
-          team:          editForm.team.trim() || null,
-          memberCode:    editForm.memberCode.trim() || null,
-          hourlyRateUsd: editForm.hourlyRateUsd.trim() === '' ? null : editForm.hourlyRateUsd.trim(),
-          dateOfBirth:   editForm.dateOfBirth.trim() || null,
-          startDate:     editForm.startDate.trim() || null,
-          endDate:       editForm.endDate.trim() || null,
-          driveUrl:      editForm.driveUrl.trim() || null,
+          id:                   userId,
+          name:                 editForm.name.trim(),
+          username:             editForm.username.trim().toLowerCase(),
+          email:                editForm.email.trim().toLowerCase(),
+          jobTitle:             editForm.jobTitle.trim() || null,
+          role:                 editForm.role,
+          isActive:             editForm.isActive ? 1 : 0,
+          team:                 editForm.team.trim() || null,
+          location:             editForm.location.trim() || null,
+          memberCode:           editForm.memberCode.trim() || null,
+          hourlyRateUsd:        editForm.hourlyRateUsd.trim() === '' ? null : editForm.hourlyRateUsd.trim(),
+          dateOfBirth:          editForm.dateOfBirth.trim() || null,
+          startDate:            editForm.startDate.trim() || null,
+          endDate:              editForm.endDateAutoRenew ? null : (editForm.endDate.trim() || null),
+          endDateAutoRenew:     editForm.endDateAutoRenew,
+          driveUrl:             editForm.driveUrl.trim() || null,
           approvedHoursPerWeek: Number(editForm.approvedHoursPerWeek) || 15,
-          schedulePhtStart: editForm.schedulePhtStart.trim() || null,
-          schedulePhtEnd:   editForm.schedulePhtEnd.trim() || null,
+          schedulePhtStart:     editForm.schedulePhtStart.trim() || null,
+          schedulePhtEnd:       editForm.schedulePhtEnd.trim() || null,
         }),
       });
-      const data = (await res.json()) as { user?: UserRow; error?: string };
+      const data = (await res.json()) as { user?: Partial<UserRow>; error?: string };
       if (!res.ok) { setError(data.error ?? 'Failed to save'); return; }
 
       const afterStep1: UserRow = { ...profileUser, ...data.user };
-      setUserList(prev => prev.map(u => u.id === userId ? afterStep1 : u));
+      setUserList((prev) => prev.map((u) => (u.id === userId ? afterStep1 : u)));
       setProfileUser(afterStep1);
 
       const res2 = await fetch(`/api/admin/users/${userId}/reporting`, {
@@ -547,14 +819,19 @@ export function UserManagementTable({
           isHidden: editForm.isHidden,
         }),
       });
-      const reporting = (await res2.json()) as { reportsToUserId?: number | null; alsoReportsToUserIds?: number[]; isHidden?: boolean; error?: string };
+      const reporting = (await res2.json()) as {
+        reportsToUserId?: number | null;
+        alsoReportsToUserIds?: number[];
+        isHidden?: boolean;
+        error?: string;
+      };
       if (!res2.ok) {
         setError(reporting.error ?? 'Saved, but reporting lines failed to save');
         return;
       }
 
       const afterStep2: UserRow = { ...afterStep1, ...reporting };
-      setUserList(prev => prev.map(u => u.id === userId ? afterStep2 : u));
+      setUserList((prev) => prev.map((u) => (u.id === userId ? afterStep2 : u)));
       setProfileUser(afterStep2);
 
       if (editForm.apiAccessEnabled !== afterStep2.apiAccessEnabled) {
@@ -575,7 +852,7 @@ export function UserManagementTable({
           ...afterStep2,
           apiAccessEnabled: Boolean(accessData.apiAccessEnabled ?? editForm.apiAccessEnabled),
         };
-        setUserList(prev => prev.map(u => u.id === userId ? afterStep3 : u));
+        setUserList((prev) => prev.map((u) => (u.id === userId ? afterStep3 : u)));
         setProfileUser(afterStep3);
       }
 
@@ -591,7 +868,6 @@ export function UserManagementTable({
     }
   };
 
-  // Uploads the pending photo for a saved user. Returns false (with an error shown) on failure.
   const uploadPhoto = async (userId: number, file: File): Promise<boolean> => {
     try {
       const fd = new FormData();
@@ -599,8 +875,8 @@ export function UserManagementTable({
       const res = await fetch(`/api/admin/users/${userId}/reporting`, { method: 'POST', body: fd });
       const data = (await res.json()) as { photoUrl?: string; error?: string };
       if (!res.ok || !data.photoUrl) { setError(data.error ?? 'Photo upload failed'); return false; }
-      setUserList(prev => prev.map(u => u.id === userId ? { ...u, photoUrl: data.photoUrl! } : u));
-      setProfileUser(p => (p && p.id === userId ? { ...p, photoUrl: data.photoUrl! } : p));
+      setUserList((prev) => prev.map((u) => (u.id === userId ? { ...u, photoUrl: data.photoUrl! } : u)));
+      setProfileUser((p) => (p && p.id === userId ? { ...p, photoUrl: data.photoUrl! } : p));
       return true;
     } catch {
       setError('Photo upload failed');
@@ -608,8 +884,6 @@ export function UserManagementTable({
     }
   };
 
-  // Self-edit is role-only — the API rejects any other field on your own
-  // account (see admin/users/route.ts), so this sends just { id, role }.
   const saveOwnRole = async () => {
     if (!profileUser) return;
     const userId = profileUser.id;
@@ -621,9 +895,9 @@ export function UserManagementTable({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: userId, role: editForm.role }),
       });
-      const data = (await res.json()) as { user?: UserRow; error?: string };
+      const data = (await res.json()) as { user?: Partial<UserRow>; error?: string };
       if (!res.ok) { setError(data.error ?? 'Failed to save'); return; }
-      if (data.user) setUserList(prev => prev.map(u => u.id === userId ? { ...u, ...data.user } : u));
+      if (data.user) setUserList((prev) => prev.map((u) => (u.id === userId ? { ...u, ...data.user } : u)));
       if (pendingPhoto && !(await uploadPhoto(userId, pendingPhoto))) return;
       setProfileUser(null);
     } catch {
@@ -633,7 +907,6 @@ export function UserManagementTable({
     }
   };
 
-  // Soft remove (deactivate) or restore via the partial PATCH endpoint.
   const setActive = async (user: UserRow, active: boolean) => {
     setTogglingActive(true);
     setError('');
@@ -643,9 +916,9 @@ export function UserManagementTable({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: user.id, isActive: active ? 1 : 0 }),
       });
-      const data = (await res.json()) as { user?: UserRow; error?: string };
+      const data = (await res.json()) as { user?: Partial<UserRow>; error?: string };
       if (!res.ok) { setError(data.error ?? 'Failed to update'); return; }
-      if (data.user) setUserList(prev => prev.map(u => u.id === user.id ? { ...u, ...data.user } : u));
+      if (data.user) setUserList((prev) => prev.map((u) => (u.id === user.id ? { ...u, ...data.user } : u)));
       setPendingRemove(null);
     } catch {
       setError('Request failed');
@@ -657,41 +930,108 @@ export function UserManagementTable({
   const openCreate = () => {
     setNewForm(EMPTY_FORM);
     setPendingPhoto(null);
+    setPendingCreateFiles([]);
     setCreateError('');
+    setDocError('');
     setShowCreate(true);
   };
-  const closeCreate = () => { setShowCreate(false); setCreateError(''); };
+  const closeCreate = () => {
+    setShowCreate(false);
+    setCreateError('');
+    setDocError('');
+    setPendingCreateFiles([]);
+  };
+
+  const updateCreateField = <K extends keyof ProfileFormValues>(key: K, value: ProfileFormValues[K]) => {
+    setNewForm((prev) => {
+      const next: NewUserForm = { ...prev, [key]: value };
+      // Re-seed default tools when role or department changes until admin explicitly customizes them.
+      if ((key === 'role' || key === 'team') && !prev.toolAccessCustomized) {
+        next.toolAccess = defaultToolAccess(normalizeRole(next.role), next.team || null);
+      }
+      return next;
+    });
+  };
 
   const submitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreating(true);
     setCreateError('');
     try {
-      const { sendSetupEmail, reportsToUserId, alsoReportsToUserIds, isHidden, ...payload } = newForm;
+      const {
+        sendSetupEmail,
+        reportsToUserId,
+        alsoReportsToUserIds,
+        isHidden,
+        toolAccess,
+        toolAccessCustomized,
+        ...payload
+      } = newForm;
+      const bodyPayload = {
+        ...payload,
+        endDate: payload.endDateAutoRenew ? null : (payload.endDate || null),
+        ...(toolAccessCustomized ? { toolAccess } : {}),
+      };
       const res = await fetch('/api/admin/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyPayload),
       });
-      const data = (await res.json()) as { user?: UserRow; error?: string };
+      const data = (await res.json()) as { user?: Omit<UserRow, 'documents' | 'reportsToUserId' | 'alsoReportsToUserIds' | 'photoUrl' | 'isHidden'>; error?: string };
       if (!res.ok) { setCreateError(data.error ?? 'Failed to create user'); return; }
-      const created = data.user && { ...data.user, reportsToUserId: null, alsoReportsToUserIds: [], photoUrl: null, isHidden: false };
-      if (created) setUserList(prev => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)));
+      const created: UserRow | undefined = data.user
+        ? {
+            ...data.user,
+            documents: [],
+            reportsToUserId: null,
+            alsoReportsToUserIds: [],
+            photoUrl: null,
+            isHidden: false,
+          }
+        : undefined;
+      const filesToUpload = [...pendingCreateFiles];
+      const photoToUpload = pendingPhoto;
+      if (created) setUserList((prev) => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)));
       closeCreate();
-      if (created && pendingPhoto) void uploadPhoto(created.id, pendingPhoto);
+
+      if (created && photoToUpload) void uploadPhoto(created.id, photoToUpload);
+
+      if (created && filesToUpload.length > 0) {
+        try {
+          const uploadedDocs = await uploadUserDocuments(created.id, filesToUpload);
+          if (uploadedDocs.length) {
+            setUserList((prev) =>
+              prev.map((u) => (u.id === created.id ? { ...u, documents: [...uploadedDocs, ...u.documents] } : u)),
+            );
+          }
+        } catch (err) {
+          setError(
+            `${created.name} was created, but some documents failed to upload: ${err instanceof Error ? err.message : 'upload error'}`,
+          );
+        }
+      }
+
       if (created && (reportsToUserId || alsoReportsToUserIds.length || isHidden)) {
-        const reporting = { reportsToUserId: reportsToUserId ? Number(reportsToUserId) : null, alsoReportsToUserIds, isHidden };
+        const reporting = {
+          reportsToUserId: reportsToUserId ? Number(reportsToUserId) : null,
+          alsoReportsToUserIds,
+          isHidden,
+        };
         const r = await fetch(`/api/admin/users/${created.id}/reporting`, {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reporting),
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reporting),
         });
-        if (r.ok) setUserList(prev => prev.map(u => u.id === created.id ? { ...u, ...reporting } : u));
+        if (r.ok) setUserList((prev) => prev.map((u) => (u.id === created.id ? { ...u, ...reporting } : u)));
         else setError(`${created.name} was created, but their reporting lines could not be saved.`);
       }
-      // "Send setup email now" — best-effort; the account was already created.
+
       if (sendSetupEmail && created) {
         try {
           const r2 = await fetch(`/api/admin/users/${created.id}/send-setup-email`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
           });
           const d2 = (await r2.json()) as { ok?: boolean; sentAt?: string; error?: string };
           if (r2.ok && d2.ok && d2.sentAt) {
@@ -710,868 +1050,967 @@ export function UserManagementTable({
     }
   };
 
-  const handleImpersonate = async(user:UserRow) =>{
-    await changeView(user.id) 
-  }
+  const handleImpersonate = async (user: UserRow) => {
+    await changeView(user.id);
+  };
 
-  // Name + Actions are always shown; colSpan for the empty row counts them too.
   const totalColSpan = visibleCols.size + 2;
 
   return (
-    <div className="space-y-3">
-      {liveAlert && (
-        <div className="flex items-center gap-2.5 bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-lg text-sm">
-          <span className="relative flex h-2.5 w-2.5 shrink-0">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-green-500" />
-          </span>
-          <Users className="w-4 h-4 shrink-0" />
-          {liveAlert}
-        </div>
-      )}
+    <TooltipProvider delay={150}>
+      <div className="space-y-3">
+        {liveAlert && (
+          <div className="flex items-center gap-2.5 rounded-lg border border-green-200 bg-green-50 px-4 py-2.5 text-sm text-green-700">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500" />
+            </span>
+            <Users className="h-4 w-4 shrink-0" />
+            {liveAlert}
+          </div>
+        )}
 
-      {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">{error}</div>
-      )}
+        {error && !profileUser && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
+        )}
 
-      <div className="flex justify-end gap-2">
-        {/* Filter menu (role / team / active) */}
-        <div className="relative">
-          <Button variant="outline" onClick={() => setFilterMenuOpen(o => !o)} className="gap-2">
-            <Filter className="w-4 h-4" />
-            Filter
-            {activeFilterCount > 0 && (
-              <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1 rounded-full bg-(--rs-primary-500) text-white text-[11px] font-semibold leading-none">
-                {activeFilterCount}
-              </span>
+        {/* Toolbar: Search + Filter + Columns + Add User */}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="relative w-full sm:w-56">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-(--rs-neutral-grey-400)" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search"
+              aria-label="Search users"
+              className="h-9 w-full rounded-lg border border-(--rs-neutral-grey-200) bg-white pr-8 pl-9 text-sm text-(--rs-neutral-grey-800) placeholder:text-(--rs-neutral-grey-400) outline-none focus:border-(--rs-primary-400) focus:ring-2 focus:ring-(--rs-primary-100)"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--rs-neutral-grey-400) hover:text-(--rs-neutral-grey-600)"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             )}
-          </Button>
-          {filterMenuOpen && (
-            <>
-              <div className="fixed inset-0 z-10" onClick={() => setFilterMenuOpen(false)} />
-              <div className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-(--rs-neutral-grey-200) bg-white shadow-lg p-1.5">
-                <div className="flex items-center justify-between px-2 py-1.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">Status</p>
-                  {activeFilterCount > 0 && (
-                    <button type="button" onClick={clearFilters} className="text-[11px] font-medium text-(--rs-primary-600) hover:text-(--rs-primary-700)">
-                      Clear all
-                    </button>
-                  )}
-                </div>
-                <div className="flex gap-1 px-2 pb-2">
-                  {(['active', 'inactive', 'all'] as ActiveFilter[]).map(opt => (
-                    <button
-                      key={opt}
-                      type="button"
-                      onClick={() => setFilterActivePersisted(opt)}
-                      className={`flex-1 rounded-lg border px-2 py-1 text-xs font-medium capitalize transition-colors ${
-                        filterActive === opt
-                          ? 'border-(--rs-primary-300) bg-(--rs-primary-50) text-(--rs-primary-700)'
-                          : 'border-(--rs-neutral-grey-200) text-(--rs-neutral-grey-600) hover:bg-(--rs-neutral-grey-50)'
-                      }`}
-                    >
-                      {opt}
-                    </button>
-                  ))}
-                </div>
+          </div>
 
-                <label className="flex items-center gap-2.5 mx-0 px-2 py-1.5 rounded-lg hover:bg-(--rs-neutral-grey-50) cursor-pointer text-sm text-(--rs-neutral-grey-700) border-t border-(--rs-neutral-grey-100)">
-                  <input
-                    type="checkbox"
-                    checked={filterSowEnding}
-                    onChange={toggleFilterSowEnding}
-                    className="w-4 h-4 rounded accent-(--rs-primary-500)"
-                  />
-                  SOW ending (75 days or less)
-                </label>
-
-                <p className="px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400) border-t border-(--rs-neutral-grey-100)">Role</p>
-                <div className="max-h-40 overflow-y-auto">
-                  {availableRoles.map(role => (
-                    <label key={role} className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-(--rs-neutral-grey-50) cursor-pointer text-sm text-(--rs-neutral-grey-700)">
-                      <input
-                        type="checkbox"
-                        checked={filterRoles.has(role)}
-                        onChange={() => toggleFilterRole(role)}
-                        className="w-4 h-4 rounded accent-(--rs-primary-500)"
-                      />
-                      {roleDisplayLabel(role)}
-                    </label>
-                  ))}
-                </div>
-
-                <p className="px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400) border-t border-(--rs-neutral-grey-100)">Department</p>
-                <div className="max-h-40 overflow-y-auto">
-                  {availableTeams.map(team => (
-                    <label key={team} className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-(--rs-neutral-grey-50) cursor-pointer text-sm text-(--rs-neutral-grey-700)">
-                      <input
-                        type="checkbox"
-                        checked={filterTeams.has(team)}
-                        onChange={() => toggleFilterTeam(team)}
-                        className="w-4 h-4 rounded accent-(--rs-primary-500)"
-                      />
-                      {team === NO_TEAM ? 'No department' : team}
-                    </label>
-                  ))}
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-
-        {/* Columns show/hide menu */}
-        <div className="relative">
-          <Button variant="outline" onClick={() => setColsMenuOpen(o => !o)} className="gap-2">
-            <SlidersHorizontal className="w-4 h-4" />
-            Columns
-          </Button>
-          {colsMenuOpen && (
-            <>
-              <div className="fixed inset-0 z-10" onClick={() => setColsMenuOpen(false)} />
-              <div className="absolute right-0 z-20 mt-1 w-56 rounded-xl border border-(--rs-neutral-grey-200) bg-white shadow-lg p-1.5">
-                <p className="px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">Show columns</p>
-                {COLUMNS.map(c => (
-                  <label key={c.key} className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-(--rs-neutral-grey-50) cursor-pointer text-sm text-(--rs-neutral-grey-700)">
-                    <input
-                      type="checkbox"
-                      checked={show(c.key)}
-                      onChange={() => toggleCol(c.key)}
-                      className="w-4 h-4 rounded accent-(--rs-primary-500)"
-                    />
-                    {c.label}
-                  </label>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-        <Button onClick={openCreate} className="gap-2">
-          <UserPlus className="w-4 h-4" />
-          Add User
-        </Button>
-      </div>
-
-      <div className="rounded-xl border border-(--rs-neutral-grey-200) bg-white overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50)">
-                <SortableTh label="Name" k="name" sort={sort} onSort={toggleSort} width="w-48" />
-                {show('role') && <SortableTh label="Role" k="role" sort={sort} onSort={toggleSort} width="w-28" />}
-                {show('team') && <SortableTh label="Department" k="team" sort={sort} onSort={toggleSort} width="w-40" />}
-                {show('approvedHoursPerWeek') && <SortableTh label="Approved Hours" k="approvedHoursPerWeek" sort={sort} onSort={toggleSort} width="w-32" align="center" />}
-                {show('schedulePht') && <th className="text-left px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-36">Schedule PHT</th>}
-                {show('schedulePst') && <th className="text-left px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-40">Schedule PST</th>}
-                {show('isActive') && <SortableTh label="Active" k="isActive" sort={sort} onSort={toggleSort} width="w-20" align="center" />}
-                {show('apiAccessEnabled') && <SortableTh label="AI API" k="apiAccessEnabled" sort={sort} onSort={toggleSort} width="w-24" align="center" />}
-                {show('dateOfBirth') && <SortableTh label="Birth Date" k="dateOfBirth" sort={sort} onSort={toggleSort} width="w-32" />}
-                {show('startDate') && <SortableTh label="Start Date" k="startDate" sort={sort} onSort={toggleSort} width="w-32" />}
-                {show('endDate') && <SortableTh label="End Date" k="endDate" sort={sort} onSort={toggleSort} width="w-32" />}
-                {show('driveUrl') && <th className="text-center px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-16">File</th>}
-                {show('memberCode') && <SortableTh label="Member Code" k="memberCode" sort={sort} onSort={toggleSort} width="w-32" />}
-                {show('hourlyRateUsd') && <SortableTh label="Rate (USD/hr)" k="hourlyRateUsd" sort={sort} onSort={toggleSort} width="w-32" align="right" />}
-                <th className="text-right px-4 py-3 font-semibold text-(--rs-neutral-grey-600) w-28">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-(--rs-neutral-grey-100)">
-              {sortedUsers.map(user => {
-                const badge = ROLE_BADGE[user.role.toLowerCase()] ?? ROLE_BADGE.ic;
-                const pst = pstLabel(user.schedulePhtStart, user.schedulePhtEnd);
-                return (
-                  <tr key={user.id} className={`hover:bg-(--rs-neutral-grey-50) transition-colors ${!user.isActive ? 'opacity-50' : ''}`}>
-                    <td className="px-4 py-3">
+          {/* Filter menu */}
+          <div className="relative">
+            <Button variant="outline" onClick={() => setFilterMenuOpen((o) => !o)} className="gap-2">
+              <Filter className="h-4 w-4" />
+              Filter
+              {activeFilterCount > 0 && (
+                <span className="inline-flex h-5 min-w-[1.25rem] items-center justify-center rounded-full bg-(--rs-primary-500) px-1 text-[11px] font-semibold leading-none text-white">
+                  {activeFilterCount}
+                </span>
+              )}
+            </Button>
+            {filterMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setFilterMenuOpen(false)} />
+                <div className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-(--rs-neutral-grey-200) bg-white p-1.5 shadow-lg">
+                  <div className="flex items-center justify-between px-2 py-1.5">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">Status</p>
+                    {activeFilterCount > 0 && (
                       <button
                         type="button"
-                        onClick={() => openProfile(user)}
-                        className="text-left font-medium text-(--rs-neutral-grey-900) hover:underline cursor-pointer"
-                        title="View / edit profile"
+                        onClick={clearFilters}
+                        className="text-[11px] font-medium text-(--rs-primary-600) hover:text-(--rs-primary-700)"
                       >
-                        {user.name}
+                        Clear all
                       </button>
-                      <div className="text-xs text-(--rs-neutral-grey-400)">{user.username} · {user.email}</div>
-                      {user.setupEmailSentAt && (
-                        <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-(--rs-neutral-grey-400)">
-                          <MailCheck className="w-3 h-3 text-(--rs-primary-500)" /> Setup email sent · {fmtSent(user.setupEmailSentAt)}
-                        </div>
-                      )}
-                    </td>
-
-                    {show('role') && (
-                      <td className="px-4 py-3">
-                        <span className={`inline-block text-xs px-2 py-0.5 rounded border font-medium ${badge}`}>
-                          {roleDisplayLabel(user.role)}
-                        </span>
-                      </td>
                     )}
+                  </div>
+                  <div className="flex gap-1 px-2 pb-2">
+                    {(['active', 'inactive', 'all'] as ActiveFilter[]).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => setFilterActivePersisted(opt)}
+                        className={`flex-1 rounded-lg border px-2 py-1 text-xs font-medium capitalize transition-colors ${
+                          filterActive === opt
+                            ? 'border-(--rs-primary-300) bg-(--rs-primary-50) text-(--rs-primary-700)'
+                            : 'border-(--rs-neutral-grey-200) text-(--rs-neutral-grey-600) hover:bg-(--rs-neutral-grey-50)'
+                        }`}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
 
-                    {show('team') && (
-                      <td className="px-4 py-3">
-                        {user.team ? (
-                          <span className="text-xs text-(--rs-neutral-grey-700)">{user.team}</span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">No department</span>
-                        )}
-                      </td>
-                    )}
+                  <label className="flex cursor-pointer items-center gap-2.5 border-t border-(--rs-neutral-grey-100) px-2 py-1.5 text-sm text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)">
+                    <input
+                      type="checkbox"
+                      checked={filterSowEnding}
+                      onChange={toggleFilterSowEnding}
+                      className="h-4 w-4 rounded accent-(--rs-primary-500)"
+                    />
+                    SOW ending (75 days or less)
+                  </label>
 
-                    {/* Approved Hours */}
-                    {show('approvedHoursPerWeek') && (
-                      <td className="px-4 py-3 text-center">
-                        <span className="text-sm text-(--rs-neutral-grey-700) tabular-nums">{user.approvedHoursPerWeek} hrs</span>
-                      </td>
-                    )}
-
-                    {/* Schedule PHT */}
-                    {show('schedulePht') && (
-                      <td className="px-4 py-3">
-                        {user.schedulePhtStart && user.schedulePhtEnd ? (
-                          <span className="text-xs text-(--rs-neutral-grey-700) tabular-nums whitespace-nowrap">{formatPhtRange(user.schedulePhtStart, user.schedulePhtEnd)}</span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">—</span>
-                        )}
-                      </td>
-                    )}
-
-                    {/* Schedule PST (derived, read-only) */}
-                    {show('schedulePst') && (
-                      <td className="px-4 py-3">
-                        {pst ? (
-                          <span className="text-xs text-(--rs-neutral-grey-600) tabular-nums whitespace-nowrap">
-                            {pst.range}
-                            <span className="ml-1 text-[10px] font-semibold text-(--rs-neutral-grey-400)">{pst.zone}</span>
-                          </span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">—</span>
-                        )}
-                      </td>
-                    )}
-
-                    {show('isActive') && (
-                      <td className="px-4 py-3 text-center">
-                        <span
-                          className={`inline-block w-2.5 h-2.5 rounded-full ${user.isActive ? 'bg-green-500' : 'bg-(--rs-neutral-grey-300)'}`}
-                          title={user.isActive ? 'Active' : 'Inactive'}
+                  <p className="border-t border-(--rs-neutral-grey-100) px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">
+                    Role
+                  </p>
+                  <div className="max-h-40 overflow-y-auto">
+                    {availableRoles.map((role) => (
+                      <label
+                        key={role}
+                        className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={filterRoles.has(role)}
+                          onChange={() => toggleFilterRole(role)}
+                          className="h-4 w-4 rounded accent-(--rs-primary-500)"
                         />
-                      </td>
-                    )}
+                        {roleDisplayLabel(role)}
+                      </label>
+                    ))}
+                  </div>
 
-                    {show('apiAccessEnabled') && (
-                      <td className="px-4 py-3 text-center">
-                        <span
-                          className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                            user.apiAccessEnabled
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                              : 'border-red-200 bg-red-50 text-red-700'
-                          }`}
-                        >
-                          {user.apiAccessEnabled ? 'Allowed' : 'Blocked'}
-                        </span>
-                      </td>
-                    )}
+                  <p className="border-t border-(--rs-neutral-grey-100) px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">
+                    Department
+                  </p>
+                  <div className="max-h-40 overflow-y-auto">
+                    {availableTeams.map((team) => (
+                      <label
+                        key={team}
+                        className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={filterTeams.has(team)}
+                          onChange={() => toggleFilterTeam(team)}
+                          className="h-4 w-4 rounded accent-(--rs-primary-500)"
+                        />
+                        {team === NO_TEAM ? 'No department' : team}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
 
-                    {/* Birth Date */}
-                    {show('dateOfBirth') && (
+          {/* Columns show/hide menu — grouped into PROFILE & WORK PROFILE alphabetically */}
+          <div className="relative">
+            <Button
+              variant="outline"
+              onClick={() => setColsMenuOpen((o) => !o)}
+              className={`gap-2 ${colsMenuOpen ? 'border-(--rs-primary-400) bg-(--rs-primary-50)/50 text-(--rs-primary-700)' : ''}`}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+              Columns
+            </Button>
+            {colsMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setColsMenuOpen(false)} />
+                <div className="absolute right-0 z-20 mt-1 max-h-[75vh] w-56 overflow-y-auto rounded-xl border border-(--rs-neutral-grey-200) bg-white p-1.5 shadow-lg">
+                  <p className="px-2 py-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">
+                    PROFILE
+                  </p>
+                  {PROFILE_COLUMNS.map((c) => (
+                    <label
+                      key={c.key}
+                      className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={show(c.key)}
+                        onChange={() => toggleCol(c.key)}
+                        className="h-4 w-4 rounded accent-(--rs-primary-500)"
+                      />
+                      {c.label}
+                    </label>
+                  ))}
+
+                  <p className="mt-1 border-t border-(--rs-neutral-grey-100) px-2 pt-2 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-(--rs-neutral-grey-400)">
+                    WORK PROFILE
+                  </p>
+                  {WORK_PROFILE_COLUMNS.map((c) => (
+                    <label
+                      key={c.key}
+                      className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-(--rs-neutral-grey-700) hover:bg-(--rs-neutral-grey-50)"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={show(c.key)}
+                        onChange={() => toggleCol(c.key)}
+                        className="h-4 w-4 rounded accent-(--rs-primary-500)"
+                      />
+                      {c.label}
+                    </label>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          <Button onClick={openCreate} className="gap-2">
+            <UserPlus className="h-4 w-4" />
+            Add User
+          </Button>
+        </div>
+
+        {/* Users Table */}
+        <div className="overflow-hidden rounded-xl border border-(--rs-neutral-grey-200) bg-white">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50)">
+                  <SortableTh label="Name" k="name" sort={sort} onSort={toggleSort} width="min-w-56" />
+                  {show('role') && <SortableTh label="Role" k="role" sort={sort} onSort={toggleSort} width="w-24" />}
+                  {show('team') && <SortableTh label="Department" k="team" sort={sort} onSort={toggleSort} width="w-36" />}
+                  {show('approvedHoursPerWeek') && (
+                    <SortableTh label="Approved Hours" k="approvedHoursPerWeek" sort={sort} onSort={toggleSort} width="w-32" align="left" />
+                  )}
+                  {show('schedule') && (
+                    <th className="px-4 py-3 text-left font-semibold text-(--rs-neutral-grey-600) whitespace-nowrap">
+                      Schedule
+                    </th>
+                  )}
+                  {show('endDate') && <SortableTh label="End Date" k="endDate" sort={sort} onSort={toggleSort} width="w-32" />}
+                  {show('toolAccess') && (
+                    <th className="px-4 py-3 text-left font-semibold text-(--rs-neutral-grey-600) whitespace-nowrap">
+                      Tool Access
+                    </th>
+                  )}
+                  {show('isActive') && (
+                    <SortableTh label="Status" k="isActive" sort={sort} onSort={toggleSort} width="w-20" align="center" />
+                  )}
+                  {show('email') && <SortableTh label="Email" k="email" sort={sort} onSort={toggleSort} />}
+                  {show('dateOfBirth') && <SortableTh label="Date of Birth" k="dateOfBirth" sort={sort} onSort={toggleSort} width="w-32" />}
+                  {show('location') && <SortableTh label="Location" k="location" sort={sort} onSort={toggleSort} width="w-36" />}
+                  {show('memberCode') && <SortableTh label="Member Code" k="memberCode" sort={sort} onSort={toggleSort} width="w-32" />}
+                  {show('file') && (
+                    <th className="w-20 px-4 py-3 text-center font-semibold text-(--rs-neutral-grey-600)">File</th>
+                  )}
+                  {show('reportsTo') && (
+                    <th className="px-4 py-3 text-left font-semibold text-(--rs-neutral-grey-600) whitespace-nowrap">
+                      Reports To
+                    </th>
+                  )}
+                  {show('startDate') && <SortableTh label="Start Date" k="startDate" sort={sort} onSort={toggleSort} width="w-32" />}
+                  {show('hourlyRateUsd') && (
+                    <SortableTh label="Hourly Rate" k="hourlyRateUsd" sort={sort} onSort={toggleSort} width="w-28" align="left" />
+                  )}
+                  {show('apiAccessEnabled') && (
+                    <SortableTh label="AI API" k="apiAccessEnabled" sort={sort} onSort={toggleSort} width="w-24" align="center" />
+                  )}
+                  <th className="w-28 px-4 py-3 text-right font-semibold text-(--rs-neutral-grey-600)">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-(--rs-neutral-grey-100)">
+                {sortedUsers.map((user) => {
+                  const badge = ROLE_BADGE[user.role.toLowerCase()] ?? ROLE_BADGE.ic;
+                  const isAdmin = normalizeRole(user.role) === 'admin';
+                  const isSelf = currentUserId === user.id;
+                  const scheduleDisplay = formatPhtRange12h(user.schedulePhtStart, user.schedulePhtEnd);
+                  const reportsToName = user.reportsToUserId != null
+                    ? (userNameById.get(user.reportsToUserId) ?? 'Unknown')
+                    : 'Robbie Galoso';
+                  const docCount = user.documents.length;
+
+                  return (
+                    <tr
+                      key={user.id}
+                      className={`transition-colors hover:bg-(--rs-neutral-grey-50) ${!user.isActive ? 'opacity-55' : ''}`}
+                    >
+                      {/* Name (locked) */}
                       <td className="px-4 py-3">
-                        {user.dateOfBirth ? (
-                          <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">{fmtDate(user.dateOfBirth)}</span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">—</span>
-                        )}
-                      </td>
-                    )}
-
-                    {/* Start Date */}
-                    {show('startDate') && (
-                      <td className="px-4 py-3">
-                        {user.startDate ? (
-                          <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">{fmtDate(user.startDate)}</span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">—</span>
-                        )}
-                      </td>
-                    )}
-
-                    {/* End Date */}
-                    {show('endDate') && (
-                      <td className="px-4 py-3">
-                        {user.endDate ? (
-                          <div className="flex flex-col items-start gap-1">
-                            <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">{fmtDate(user.endDate)}</span>
-                            <SowEndBadge endDate={user.endDate} today={sowToday} />
+                        <div className="flex items-start gap-2.5">
+                          <PersonAvatar name={user.name} photoUrl={user.photoUrl} size={32} className="mt-0.5" />
+                          <div className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => openProfile(user)}
+                              className="cursor-pointer text-left font-medium text-(--rs-neutral-grey-900) hover:underline"
+                            >
+                              {user.name}
+                            </button>
+                            <div className="truncate text-xs text-(--rs-neutral-grey-400)">
+                              {user.username} · {user.email}
+                            </div>
+                            {user.setupEmailSentAt && (
+                              <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-(--rs-neutral-grey-400)">
+                                <MailCheck className="h-3 w-3 text-(--rs-primary-500)" />
+                                Setup email sent · {fmtSent(user.setupEmailSentAt)}
+                              </div>
+                            )}
                           </div>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">—</span>
-                        )}
+                        </div>
                       </td>
-                    )}
 
-                    {/* Drive file */}
-                    {show('driveUrl') && (
-                      <td className="px-4 py-3 text-center">
-                        {user.driveUrl ? (
-                          <a href={user.driveUrl} target="_blank" rel="noopener noreferrer"
-                            title="Open Google Drive file"
-                            className="inline-flex text-(--rs-primary-600) hover:text-(--rs-primary-700)">
-                            <FileText className="w-4 h-4" />
-                          </a>
-                        ) : (
-                          <FileText className="w-4 h-4 mx-auto text-(--rs-neutral-grey-200)" />
-                        )}
-                      </td>
-                    )}
+                      {/* Role */}
+                      {show('role') && (
+                        <td className="px-4 py-3">
+                          <span className={`inline-block rounded border px-2 py-0.5 text-xs font-medium ${badge}`}>
+                            {roleDisplayLabel(user.role)}
+                          </span>
+                        </td>
+                      )}
 
-                    {show('memberCode') && (
-                      <td className="px-4 py-3">
-                        {user.memberCode ? (
-                          <code className="text-[11px] font-mono text-(--rs-neutral-grey-600)">{user.memberCode}</code>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">Not set</span>
-                        )}
-                      </td>
-                    )}
-
-                    {show('hourlyRateUsd') && (
-                      <td className="px-4 py-3 text-right">
-                        {user.hourlyRateUsd != null ? (
-                          <span className="text-sm font-medium text-(--rs-neutral-grey-800) tabular-nums">$ {formatUsd(user.hourlyRateUsd)}</span>
-                        ) : (
-                          <span className="text-xs text-(--rs-neutral-grey-300) italic">Not set</span>
-                        )}
-                      </td>
-                    )}
-
-                    <td className="px-4 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        {currentUserId !== user.id && user.isActive && normalizeRole(user.role) !== 'admin' && (
-                        <Button size="sm" variant="ghost"
-                          className="h-7 px-2.5 text-(--rs-neutral-grey-500) hover:text-(--rs-neutral-grey-900)"
-                          onClick={() => handleImpersonate(user)}>
-                          <Eye className="w-3.5 h-3.5 mr-1" />
-                          View
-                        </Button>
-                        )}
-                        <Button size="sm" variant="ghost"
-                          className="h-7 px-2.5 text-(--rs-neutral-grey-500) hover:text-(--rs-neutral-grey-900)"
-                          onClick={() => openProfile(user)}>
-                          <Pencil className="w-3.5 h-3.5 mr-1" />Edit
-                        </Button>
-                        {user.isActive && (
-                          <Button size="icon" variant="ghost"
-                            className="w-7 h-7 text-(--rs-neutral-grey-400) hover:text-(--rs-primary-700) hover:bg-(--rs-primary-50)"
-                            onClick={() => setSetupEmailUser({ id: user.id, name: user.name, email: user.email, role: user.role, team: user.team })}
-                            title={user.setupEmailSentAt ? 'Resend account-setup email' : 'Send account-setup email'}>
-                            {user.setupEmailSentAt ? <MailCheck className="w-3.5 h-3.5" /> : <Mail className="w-3.5 h-3.5" />}
-                          </Button>
-                        )}
-                        {currentUserId !== user.id && (
-                          user.isActive ? (
-                            <Button size="sm" variant="ghost"
-                              className="h-7 px-2.5 text-red-500 hover:text-red-700 hover:bg-red-50"
-                              onClick={() => setPendingRemove(user)} title="Remove (deactivate)">
-                              <UserMinus className="w-3.5 h-3.5 mr-1" />Remove
-                            </Button>
+                      {/* Department */}
+                      {show('team') && (
+                        <td className="px-4 py-3">
+                          {user.team ? (
+                            <span className="text-xs text-(--rs-neutral-grey-700)">{user.team}</span>
                           ) : (
-                            <Button size="sm" variant="ghost"
-                              className="h-7 px-2.5 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
-                              onClick={() => setActive(user, true)} disabled={togglingActive} title="Restore (reactivate)">
-                              <RotateCcw className="w-3.5 h-3.5 mr-1" />Restore
-                            </Button>
-                          )
-                        )}
-                      </div>
+                            <span className="text-xs italic text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Approved Hours (left-aligned) */}
+                      {show('approvedHoursPerWeek') && (
+                        <td className="px-4 py-3 text-left">
+                          <span className="text-sm tabular-nums text-(--rs-neutral-grey-700) whitespace-nowrap">
+                            {user.approvedHoursPerWeek} hrs
+                          </span>
+                        </td>
+                      )}
+
+                      {/* Schedule */}
+                      {show('schedule') && (
+                        <td className="px-4 py-3 text-left">
+                          {scheduleDisplay ? (
+                            <span className="text-xs tabular-nums text-(--rs-neutral-grey-700) whitespace-nowrap">
+                              {scheduleDisplay}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* End Date */}
+                      {show('endDate') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.endDateAutoRenew ? (
+                            <span className="inline-flex items-center rounded-md border border-(--rs-neutral-grey-200) bg-(--rs-neutral-grey-50) px-2 py-0.5 text-xs font-medium text-(--rs-neutral-grey-700) whitespace-nowrap">
+                              Auto-renew
+                            </span>
+                          ) : user.endDate ? (
+                            <div className="flex flex-col items-start gap-1">
+                              <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">
+                                {fmtDate(user.endDate)}
+                              </span>
+                              <SowEndBadge endDate={user.endDate} today={sowToday} />
+                            </div>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Tool Access */}
+                      {show('toolAccess') && (
+                        <td className="px-4 py-3 text-left">
+                          <ToolAccessPopover
+                            userName={user.name}
+                            isAdmin={isAdmin}
+                            disabled={isSelf}
+                            selectedTools={user.toolAccess}
+                            onChange={(nextTools) => updateUserToolAccess(user, nextTools)}
+                            variant="cell"
+                            saveMode="auto"
+                          />
+                        </td>
+                      )}
+
+                      {/* Status (centered dot) */}
+                      {show('isActive') && (
+                        <td className="px-4 py-3 text-center">
+                          <span
+                            className={`inline-block h-2.5 w-2.5 rounded-full ${
+                              user.isActive ? 'bg-green-500' : 'bg-(--rs-neutral-grey-300)'
+                            }`}
+                            title={user.isActive ? 'Active' : 'Inactive'}
+                          />
+                        </td>
+                      )}
+
+                      {/* Optional: Email */}
+                      {show('email') && (
+                        <td className="px-4 py-3 text-left">
+                          <span className="text-xs text-(--rs-neutral-grey-700)">{user.email}</span>
+                        </td>
+                      )}
+
+                      {/* Optional: Date of Birth */}
+                      {show('dateOfBirth') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.dateOfBirth ? (
+                            <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">
+                              {fmtDate(user.dateOfBirth)}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: Location */}
+                      {show('location') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.location ? (
+                            <span className="text-xs text-(--rs-neutral-grey-700)">{user.location}</span>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: Member Code */}
+                      {show('memberCode') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.memberCode ? (
+                            <code className="font-mono text-[11px] text-(--rs-neutral-grey-600)">{user.memberCode}</code>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: File */}
+                      {show('file') && (
+                        <td className="px-4 py-3 text-center">
+                          {docCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => openProfile(user)}
+                              title={`${docCount} uploaded file${docCount === 1 ? '' : 's'}`}
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-(--rs-primary-600) hover:bg-(--rs-primary-50) cursor-pointer"
+                            >
+                              <FileText className="h-4 w-4" />
+                              <span>{docCount}</span>
+                            </button>
+                          ) : user.driveUrl ? (
+                            <a
+                              href={user.driveUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Open Google Drive file"
+                              className="inline-flex text-(--rs-primary-600) hover:text-(--rs-primary-700)"
+                            >
+                              <FileText className="h-4 w-4" />
+                            </a>
+                          ) : (
+                            <FileText className="mx-auto h-4 w-4 text-(--rs-neutral-grey-200)" />
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: Reports To */}
+                      {show('reportsTo') && (
+                        <td className="px-4 py-3 text-left">
+                          <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">{reportsToName}</span>
+                        </td>
+                      )}
+
+                      {/* Optional: Start Date */}
+                      {show('startDate') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.startDate ? (
+                            <span className="text-xs text-(--rs-neutral-grey-700) whitespace-nowrap">
+                              {fmtDate(user.startDate)}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: Hourly Rate */}
+                      {show('hourlyRateUsd') && (
+                        <td className="px-4 py-3 text-left">
+                          {user.hourlyRateUsd != null ? (
+                            <span className="text-sm font-medium tabular-nums text-(--rs-neutral-grey-800) whitespace-nowrap">
+                              $ {formatUsd(user.hourlyRateUsd)}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-(--rs-neutral-grey-300)">—</span>
+                          )}
+                        </td>
+                      )}
+
+                      {/* Optional: AI API */}
+                      {show('apiAccessEnabled') && (
+                        <td className="px-4 py-3 text-center">
+                          <span
+                            className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                              user.apiAccessEnabled
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                : 'border-red-200 bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {user.apiAccessEnabled ? 'Allowed' : 'Blocked'}
+                          </span>
+                        </td>
+                      )}
+
+                      {/* Actions (icon-only with hover tooltips, no View eye icon) */}
+                      <td className="px-4 py-3 text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  aria-label={`Edit ${user.name}`}
+                                  className="h-7 w-7 text-(--rs-neutral-grey-500) hover:bg-(--rs-neutral-grey-100) hover:text-(--rs-neutral-grey-900)"
+                                  onClick={() => openProfile(user)}
+                                />
+                              }
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </TooltipTrigger>
+                            <TooltipContent>Edit user profile</TooltipContent>
+                          </Tooltip>
+
+                          {user.isActive && (
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    aria-label={
+                                      user.setupEmailSentAt
+                                        ? `Resend account setup email to ${user.name}`
+                                        : `Send account setup email to ${user.name}`
+                                    }
+                                    className="h-7 w-7 text-(--rs-neutral-grey-500) hover:bg-(--rs-primary-50) hover:text-(--rs-primary-700)"
+                                    onClick={() =>
+                                      setSetupEmailUser({
+                                        id: user.id,
+                                        name: user.name,
+                                        email: user.email,
+                                        role: user.role,
+                                        team: user.team,
+                                      })
+                                    }
+                                  />
+                                }
+                              >
+                                {user.setupEmailSentAt ? (
+                                  <MailCheck className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Mail className="h-3.5 w-3.5" />
+                                )}
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {user.setupEmailSentAt ? 'Resend account setup email' : 'Send account setup email'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
+                          {!isSelf &&
+                            (user.isActive ? (
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      size="icon"
+                                      variant="ghost"
+                                      aria-label={`Remove ${user.name}`}
+                                      className="h-7 w-7 text-red-500 hover:bg-red-50 hover:text-red-700"
+                                      onClick={() => setPendingRemove(user)}
+                                    />
+                                  }
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </TooltipTrigger>
+                                <TooltipContent>Remove user</TooltipContent>
+                              </Tooltip>
+                            ) : (
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      size="icon"
+                                      variant="ghost"
+                                      aria-label={`Restore ${user.name}`}
+                                      disabled={togglingActive}
+                                      className="h-7 w-7 text-emerald-600 hover:bg-emerald-50 hover:text-emerald-700"
+                                      onClick={() => setActive(user, true)}
+                                    />
+                                  }
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </TooltipTrigger>
+                                <TooltipContent>Restore user</TooltipContent>
+                              </Tooltip>
+                            ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+
+                {sortedUsers.length === 0 && (
+                  <tr>
+                    <td colSpan={totalColSpan} className="px-4 py-10 text-center text-sm italic text-(--rs-neutral-grey-400)">
+                      {userList.length === 0 ? 'No users found.' : 'No users match the current search or filters.'}
                     </td>
                   </tr>
-                );
-              })}
-
-              {sortedUsers.length === 0 && (
-                <tr>
-                  <td colSpan={totalColSpan} className="px-4 py-10 text-center text-(--rs-neutral-grey-400) italic text-sm">
-                    {userList.length === 0 ? 'No users found.' : 'No users match the current filters.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* ── Create User Modal ───────────────────────────────────────────── */}
-      {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
-          <div className="w-full max-w-2xl rounded-2xl bg-white shadow-xl border border-(--rs-neutral-grey-200) max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-(--rs-neutral-grey-100) px-6 py-4 sticky top-0 z-10 bg-white">
-              <h2 className="font-serif text-lg font-bold text-(--rs-neutral-grey-900)">Add New User</h2>
-              <button onClick={closeCreate} className="text-(--rs-neutral-grey-400) hover:text-(--rs-neutral-grey-700) rounded p-1">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={submitCreate} className="px-6 py-5 space-y-4">
-              {createError && (
-                <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2.5 rounded-lg text-sm">{createError}</div>
-              )}
-
-              <div className="flex items-center gap-4">
-                <label title="Add photo" className="group relative w-16 h-16 shrink-0 rounded-full overflow-hidden bg-(--rs-neutral-grey-100) cursor-pointer">
-                  {pendingPhotoPreview && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={pendingPhotoPreview} alt="" className="w-full h-full object-cover" />
-                  )}
-                  <span className={`absolute inset-0 flex items-center justify-center bg-black/50 text-[10px] font-medium text-white text-center leading-tight transition-opacity ${pendingPhotoPreview ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'}`}>
-                    {pendingPhotoPreview ? 'Change photo' : 'Add photo'}
-                  </span>
-                  <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only"
-                    onChange={e => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
-                      if (!file) return;
-                      const invalid = photoError(file);
-                      setCreateError(invalid ?? '');
-                      if (!invalid) setPendingPhoto(file);
-                    }} />
-                </label>
-                <p className="text-xs text-(--rs-neutral-grey-500)">Photo (optional) — JPG, PNG or WebP, up to 4 MB.</p>
-              </div>
-
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="Full Name" required>
-                  <input autoFocus required value={newForm.name} onChange={e => setNewForm(f => ({ ...f, name: e.target.value }))}
-                    className={inputCls} placeholder="e.g. Jane Dela Cruz" />
-                </Field>
-                <Field label="Username" required>
-                  <input required value={newForm.username} onChange={e => setNewForm(f => ({ ...f, username: e.target.value }))}
-                    className={inputCls} placeholder="e.g. jane_dc" />
-                </Field>
-              </div>
-
-              <Field label="Email" required>
-                <input required type="email" value={newForm.email} onChange={e => setNewForm(f => ({ ...f, email: e.target.value }))}
-                  className={inputCls} placeholder="jane@romega-solutions.com" />
-              </Field>
-
-              <Field label="Temporary Password" required>
-                <div className="relative">
-                  <input required type={showPassword ? 'text' : 'password'} minLength={8}
-                    value={newForm.password} onChange={e => setNewForm(f => ({ ...f, password: e.target.value }))}
-                    className={`${inputCls} pr-10`} placeholder="Min 8 characters" />
-                  <button type="button" tabIndex={-1} onClick={() => setShowPassword(v => !v)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-(--rs-neutral-grey-400)">
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </Field>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="Role">
-                  <select value={newForm.role} onChange={e => setNewForm(f => ({ ...f, role: e.target.value }))}
-                    className={inputCls}>
-                    {ROLE_OPTIONS.map(r => <option key={r} value={r}>{roleDisplayLabel(r)}</option>)}
-                  </select>
-                </Field>
-                <Field label="Department" required>
-                  <select required value={newForm.team} onChange={e => setNewForm(f => ({ ...f, team: e.target.value }))}
-                    className={inputCls}>
-                    <option value="">— Select —</option>
-                    {DEPARTMENTS.map(d => <option key={d} value={d}>{d}</option>)}
-                  </select>
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <LeadFields options={userList.filter(u => u.isActive)} reportsTo={newForm.reportsToUserId} also={newForm.alsoReportsToUserIds}
-                  onChange={(reportsToUserId, alsoReportsToUserIds) => setNewForm(f => ({ ...f, reportsToUserId, alsoReportsToUserIds }))}
-                  hidden={newForm.isHidden} onHiddenChange={isHidden => setNewForm(f => ({ ...f, isHidden }))} />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="Job Title" required>
-                  <input required value={newForm.jobTitle} onChange={e => setNewForm(f => ({ ...f, jobTitle: e.target.value }))}
-                    className={inputCls} placeholder="e.g. Software Engineer" />
-                </Field>
-                <Field label="Member Code">
-                  <input value={newForm.memberCode} onChange={e => setNewForm(f => ({ ...f, memberCode: e.target.value }))}
-                    className={inputCls} placeholder="e.g. ACNG-1" />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="Approved Hours / week" required>
-                  <input required type="number" min={1} max={60} inputMode="numeric"
-                    value={newForm.approvedHoursPerWeek} onChange={e => setNewForm(f => ({ ...f, approvedHoursPerWeek: e.target.value }))}
-                    className={`${inputCls} tabular-nums`} placeholder="15" />
-                </Field>
-                <Field label="Hourly Rate (USD)">
-                  <div className="relative">
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-(--rs-neutral-grey-400)">$</span>
-                    <input type="number" min="0" step="0.01" inputMode="decimal"
-                      value={newForm.hourlyRateUsd} onChange={e => setNewForm(f => ({ ...f, hourlyRateUsd: e.target.value }))}
-                      className={`${inputCls} pl-7 tabular-nums`} placeholder="0.00" />
-                  </div>
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="Schedule start (PHT)" required>
-                  <input required type="time" value={newForm.schedulePhtStart}
-                    onChange={e => setNewForm(f => ({ ...f, schedulePhtStart: e.target.value }))} className={inputCls} />
-                </Field>
-                <Field label="Schedule end (PHT)" required>
-                  <input required type="time" value={newForm.schedulePhtEnd}
-                    onChange={e => setNewForm(f => ({ ...f, schedulePhtEnd: e.target.value }))} className={inputCls} />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <Field label="Date of Birth">
-                  <input type="date" value={newForm.dateOfBirth}
-                    onChange={e => setNewForm(f => ({ ...f, dateOfBirth: e.target.value }))} className={inputCls} />
-                </Field>
-                <Field label="Start Date">
-                  <input type="date" value={newForm.startDate}
-                    onChange={e => setNewForm(f => ({ ...f, startDate: e.target.value }))} className={inputCls} />
-                </Field>
-                <Field label="End Date">
-                  <input type="date" value={newForm.endDate}
-                    onChange={e => setNewForm(f => ({ ...f, endDate: e.target.value }))} className={inputCls} />
-                </Field>
-              </div>
-
-              <Field label="Google Drive File (link)" required>
-                <input required type="url" value={newForm.driveUrl}
-                  onChange={e => setNewForm(f => ({ ...f, driveUrl: e.target.value }))}
-                  className={inputCls} placeholder="https://drive.google.com/…" />
-              </Field>
-
-              <label className="flex items-center gap-2.5 text-sm text-(--rs-neutral-grey-700) cursor-pointer pt-1">
-                <input type="checkbox" checked={newForm.sendSetupEmail}
-                  onChange={e => setNewForm(f => ({ ...f, sendSetupEmail: e.target.checked }))}
-                  className="w-4 h-4 rounded accent-(--rs-primary-500)" />
-                Send the account-setup email now
-              </label>
-
-              <div className="flex justify-end gap-2 pt-1">
-                <Button type="button" variant="ghost" onClick={closeCreate} disabled={creating}>Cancel</Button>
-                <Button type="submit" disabled={creating} className="gap-2">
-                  {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                  {creating ? 'Creating…' : 'Create User'}
-                </Button>
-              </div>
-            </form>
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
-      )}
 
-      {/* ── Profile editor (clicking a name / Edit) ─────────────────────── */}
-      <Dialog open={profileUser !== null} onOpenChange={(o) => { if (!o) closeProfile(); }}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-          {profileUser && (() => {
-            // Self-edits are role-only — the API rejects every other field on
-            // your own account (see admin/users/route.ts).
-            const isSelf = currentUserId === profileUser.id;
-            const leadOptions = userList.filter(u => u.isActive && u.id !== profileUser.id);
-            const pst = pstLabel(
-              isSelf ? profileUser.schedulePhtStart : (editForm.schedulePhtStart || null),
-              isSelf ? profileUser.schedulePhtEnd : (editForm.schedulePhtEnd || null),
-            );
-            return (
-              <>
-                <DialogHeader>
-                  <div className="flex items-center gap-4">
-                    <label title="Change photo" className="group relative w-16 h-16 shrink-0 rounded-full overflow-hidden bg-(--rs-neutral-grey-100) cursor-pointer">
-                      {(pendingPhotoPreview ?? profileUser.photoUrl) && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={(pendingPhotoPreview ?? profileUser.photoUrl)!} alt="" className="w-full h-full object-cover" />
-                      )}
-                      <span className="absolute inset-0 flex items-center justify-center bg-black/50 text-[10px] font-medium text-white text-center leading-tight transition-opacity opacity-0 group-hover:opacity-100">
-                        Change photo
-                      </span>
-                      <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only"
-                        onChange={e => {
-                          const file = e.target.files?.[0];
-                          e.target.value = '';
-                          if (!file) return;
-                          const invalid = photoError(file);
-                          setError(invalid ?? '');
-                          if (!invalid) setPendingPhoto(file);
-                        }} />
-                    </label>
-                    <div className="min-w-0">
-                      <DialogTitle>{profileUser.name}</DialogTitle>
-                      <p className="text-sm text-(--rs-neutral-grey-500)">{profileUser.username} · {profileUser.email}</p>
-                      {profileUser.jobTitle && (
-                        <p className="text-xs text-(--rs-neutral-grey-400)">{profileUser.jobTitle}</p>
-                      )}
-                    </div>
+        {/* ── Add New User Modal (4-section card layout) ──────────────────── */}
+        <Dialog open={showCreate} onOpenChange={(o) => { if (!o) closeCreate(); }}>
+          <DialogContent className="max-w-2xl max-h-[90vh] overflow-hidden p-0 gap-0 rounded-2xl">
+            <div className="flex items-center justify-between border-b border-(--rs-neutral-grey-100) px-6 py-4 pr-12">
+              <DialogTitle className="text-lg">Add New User</DialogTitle>
+            </div>
+
+            <form onSubmit={submitCreate} className="flex flex-col overflow-hidden">
+              <div className="overflow-y-auto px-6 py-5 space-y-4">
+                {createError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-700">
+                    {createError}
                   </div>
-                </DialogHeader>
-
-                {error && (
-                  <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2.5 rounded-lg text-sm">{error}</div>
                 )}
 
-                {isSelf ? (
-                  <>
-                    <div className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
-                      <div>
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-(--rs-neutral-grey-400) mb-1">Role</p>
-                        <select value={editForm.role} onChange={e => setEditForm(f => ({ ...f, role: e.target.value }))}
-                          aria-label="Your role" className={inputCls}>
-                          {ROLE_OPTIONS.map(r => <option key={r} value={r}>{roleDisplayLabel(r)}</option>)}
-                        </select>
-                      </div>
-                      <ProfileField label="Department" value={profileUser.team ?? '—'} />
-                      <ProfileField label="Member Code" value={profileUser.memberCode ?? '—'} />
-                      <ProfileField label="Approved Hours" value={`${profileUser.approvedHoursPerWeek} hrs`} />
-                      <ProfileField label="Status" value={profileUser.isActive ? 'Active' : 'Inactive'} />
-                      <ProfileField label="Schedule (PHT)" value={(profileUser.schedulePhtStart && profileUser.schedulePhtEnd) ? formatPhtRange(profileUser.schedulePhtStart, profileUser.schedulePhtEnd) : '—'} />
-                      <ProfileField label="Schedule (PST)" value={pst ? `${pst.range} ${pst.zone}` : '—'} />
-                      <ProfileField label="Birth Date" value={profileUser.dateOfBirth ? fmtDate(profileUser.dateOfBirth) : '—'} />
-                      <ProfileField label="Start Date" value={profileUser.startDate ? fmtDate(profileUser.startDate) : '—'} />
-                      <ProfileField label="End Date" value={profileUser.endDate ? fmtDate(profileUser.endDate) : '—'} />
-                      <ProfileField label="Rate (USD/hr)" value={profileUser.hourlyRateUsd != null ? `$ ${formatUsd(profileUser.hourlyRateUsd)}` : '—'} />
-                    </div>
-                    <p className="text-xs text-(--rs-neutral-grey-500)">Only your role is editable here — use the profile page for everything else.</p>
-                    <DialogFooter>
-                      <Button variant="ghost" onClick={closeProfile} disabled={saving}>Cancel</Button>
-                      <Button onClick={saveOwnRole} disabled={saving || (editForm.role === profileUser.role && !pendingPhoto)} className="gap-2">
-                        {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-                        {saving ? 'Saving…' : 'Save'}
-                      </Button>
-                    </DialogFooter>
-                  </>
-                ) : (
-                  <>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
-                      <Field label="Full Name (legal)">
-                        <input value={editForm.name} onChange={e => setEditForm(f => ({ ...f, name: e.target.value }))}
-                          aria-label="Full name" className={inputCls} />
-                      </Field>
-                      <Field label="Job Title (per contract)">
-                        <input value={editForm.jobTitle} onChange={e => setEditForm(f => ({ ...f, jobTitle: e.target.value }))}
-                          aria-label="Job title" className={inputCls} />
-                      </Field>
-                      <Field label="Username">
-                        <input value={editForm.username} onChange={e => setEditForm(f => ({ ...f, username: e.target.value }))}
-                          aria-label="Username" autoCapitalize="none" spellCheck={false} className={`${inputCls} font-mono`} />
-                      </Field>
-                      <div>
-                        <Field label="Email">
-                          <input type="email" value={editForm.email} onChange={e => setEditForm(f => ({ ...f, email: e.target.value }))}
-                            aria-label="Email" className={inputCls} />
-                        </Field>
-                        {editForm.email.trim().toLowerCase() !== profileUser.email.toLowerCase() && (
-                          <p className="mt-1.5 text-xs text-amber-700">
-                            This also changes their login email — they&apos;ll sign in with the new address. Attendance, tasks, and other history stay attached.
-                          </p>
-                        )}
-                      </div>
-                      <Field label="Role">
-                        <select value={editForm.role} onChange={e => setEditForm(f => ({ ...f, role: e.target.value }))} className={inputCls}>
-                          {ROLE_OPTIONS.map(r => <option key={r} value={r}>{roleDisplayLabel(r)}</option>)}
-                        </select>
-                      </Field>
-                      <Field label="Department">
-                        <select value={editForm.team} onChange={e => setEditForm(f => ({ ...f, team: e.target.value }))} aria-label="Department" className={inputCls}>
-                          <option value="">— No department —</option>
-                          {Array.from(new Set([editForm.team, ...DEPARTMENTS].filter(Boolean))).map(d => (
-                            <option key={d} value={d}>{d}</option>
-                          ))}
-                        </select>
-                      </Field>
-                      <LeadFields options={leadOptions} reportsTo={editForm.reportsToUserId} also={editForm.alsoReportsToUserIds}
-                        onChange={(reportsToUserId, alsoReportsToUserIds) => setEditForm(f => ({ ...f, reportsToUserId, alsoReportsToUserIds }))}
-                        hidden={editForm.isHidden} onHiddenChange={isHidden => setEditForm(f => ({ ...f, isHidden }))} />
-                      <Field label="Member Code">
-                        <input value={editForm.memberCode} onChange={e => setEditForm(f => ({ ...f, memberCode: e.target.value }))}
-                          placeholder="e.g. ACNG-1" className={`${inputCls} font-mono`} />
-                      </Field>
-                      <Field label="Approved Hours / week">
-                        <input type="number" min={1} max={60} inputMode="numeric" value={editForm.approvedHoursPerWeek}
-                          onChange={e => setEditForm(f => ({ ...f, approvedHoursPerWeek: e.target.value }))}
-                          className={`${inputCls} tabular-nums`} placeholder="15" />
-                      </Field>
-                      <Field label="Hourly Rate (USD)">
-                        <div className="relative">
-                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-(--rs-neutral-grey-400)">$</span>
-                          <input type="number" min="0" step="0.01" inputMode="decimal" value={editForm.hourlyRateUsd}
-                            onChange={e => setEditForm(f => ({ ...f, hourlyRateUsd: e.target.value }))}
-                            className={`${inputCls} pl-7 tabular-nums`} placeholder="0.00" />
-                        </div>
-                      </Field>
-                      <Field label="Status">
-                        <label className="flex items-center gap-2.5 text-sm text-(--rs-neutral-grey-700) cursor-pointer h-[42px]">
-                          <input type="checkbox" checked={editForm.isActive}
-                            onChange={e => setEditForm(f => ({ ...f, isActive: e.target.checked }))}
-                            className="w-4 h-4 rounded accent-(--rs-primary-500)" />
-                          {editForm.isActive ? 'Active' : 'Inactive'}
+                {/* Profile photo banner */}
+                <div className="flex items-center gap-4">
+                  <label
+                    title="Add photo"
+                    className="group relative h-14 w-14 shrink-0 cursor-pointer overflow-hidden rounded-full bg-(--rs-neutral-grey-100)"
+                  >
+                    {pendingPhotoPreview ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={pendingPhotoPreview} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      <PersonAvatar name={newForm.name || 'New User'} size={56} />
+                    )}
+                    <span
+                      className={`absolute inset-0 flex items-center justify-center bg-black/50 text-center text-[10px] font-medium leading-tight text-white transition-opacity ${
+                        pendingPhotoPreview ? 'opacity-0 group-hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      {pendingPhotoPreview ? 'Change' : 'Add photo'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        const invalid = photoError(file);
+                        setCreateError(invalid ?? '');
+                        if (!invalid) setPendingPhoto(file);
+                      }}
+                    />
+                  </label>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-(--rs-neutral-grey-900) truncate">
+                      {newForm.name.trim() || 'New Team Member'}
+                    </p>
+                    <p className="text-xs text-(--rs-neutral-grey-500)">
+                      Photo (optional) — click avatar to upload JPG, PNG, or WebP up to 4 MB.
+                    </p>
+                  </div>
+                </div>
+
+                <UserProfileFormSections
+                  mode="create"
+                  values={newForm}
+                  onChange={updateCreateField}
+                  leadOptions={userList.filter((u) => u.isActive)}
+                  documents={[]}
+                  pendingFiles={pendingCreateFiles}
+                  onAddFiles={(files) => setPendingCreateFiles((prev) => [...prev, ...files])}
+                  onRemovePendingFile={(idx) =>
+                    setPendingCreateFiles((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  docError={docError}
+                  toolAccess={newForm.toolAccess}
+                  onToolAccessChange={(nextTools) =>
+                    setNewForm((f) => ({ ...f, toolAccess: nextTools, toolAccessCustomized: true }))
+                  }
+                  toolAccessSaveMode="draft"
+                  sendSetupEmail={newForm.sendSetupEmail}
+                  onSendSetupEmailChange={(checked) => setNewForm((f) => ({ ...f, sendSetupEmail: checked }))}
+                />
+              </div>
+
+              <DialogFooter className="mt-0 border-t border-(--rs-neutral-grey-100) bg-white px-6 py-3.5">
+                <Button type="button" variant="outline" onClick={closeCreate} disabled={creating}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={creating} className="gap-2">
+                  {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
+                  {creating ? 'Creating…' : 'Create User'}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        {/* ── Edit User Profile Modal (4-section card layout) ─────────────── */}
+        <Dialog open={profileUser !== null} onOpenChange={(o) => { if (!o) closeProfile(); }}>
+          <DialogContent className="max-w-2xl max-h-[90vh] overflow-hidden p-0 gap-0 rounded-2xl">
+            {profileUser && (() => {
+              const isSelf = currentUserId === profileUser.id;
+              const leadOptions = userList.filter((u) => u.isActive && u.id !== profileUser.id);
+              const roleBadgeCls = ROLE_BADGE[(isSelf ? profileUser.role : editForm.role).toLowerCase()] ?? ROLE_BADGE.ic;
+              const pst = pstLabel(
+                isSelf ? profileUser.schedulePhtStart : (editForm.schedulePhtStart || null),
+                isSelf ? profileUser.schedulePhtEnd : (editForm.schedulePhtEnd || null),
+              );
+              return (
+                <>
+                  <DialogHeader className="border-b border-(--rs-neutral-grey-100) px-6 py-4 pr-12">
+                    <DialogTitle className="text-lg">Edit User Profile — {profileUser.name}</DialogTitle>
+                  </DialogHeader>
+
+                  <div className="overflow-y-auto px-6 py-5 space-y-4">
+                    {/* Profile Header Banner */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <label
+                          title="Change photo"
+                          className="group relative h-14 w-14 shrink-0 cursor-pointer overflow-hidden rounded-full bg-(--rs-neutral-grey-100)"
+                        >
+                          {pendingPhotoPreview ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img src={pendingPhotoPreview} alt="" className="h-full w-full object-cover" />
+                          ) : (
+                            <PersonAvatar name={profileUser.name} photoUrl={profileUser.photoUrl} size={56} />
+                          )}
+                          <span className="absolute inset-0 flex items-center justify-center bg-black/50 text-center text-[10px] font-medium leading-tight text-white opacity-0 transition-opacity group-hover:opacity-100">
+                            Change photo
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            className="sr-only"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!file) return;
+                              const invalid = photoError(file);
+                              setError(invalid ?? '');
+                              if (!invalid) setPendingPhoto(file);
+                            }}
+                          />
                         </label>
-                      </Field>
-                      <Field label="AI API Access">
-                        <div className="space-y-1.5">
-                          <label className="flex items-center gap-2.5 text-sm text-(--rs-neutral-grey-700) cursor-pointer h-[42px]">
-                            <input type="checkbox" checked={editForm.apiAccessEnabled}
-                              onChange={e => setEditForm(f => ({
-                                ...f,
-                                apiAccessEnabled: e.target.checked,
-                                revokeKeysOnDisable: e.target.checked ? false : f.revokeKeysOnDisable,
-                              }))}
-                              className="w-4 h-4 rounded accent-(--rs-primary-500)" />
-                            {editForm.apiAccessEnabled ? 'Allowed' : 'Blocked'}
-                          </label>
-                          {!editForm.apiAccessEnabled && profileUser.apiAccessEnabled && (
-                            <label className="flex items-center gap-2 text-xs text-red-700 cursor-pointer">
-                              <input type="checkbox" checked={editForm.revokeKeysOnDisable}
-                                onChange={e => setEditForm(f => ({ ...f, revokeKeysOnDisable: e.target.checked }))}
-                                className="w-3.5 h-3.5 rounded accent-red-600" />
-                              Also revoke existing active keys
-                            </label>
+                        <div className="min-w-0">
+                          <p className="font-serif text-base font-bold text-(--rs-neutral-grey-900) truncate">
+                            {profileUser.name}
+                          </p>
+                          <p className="text-xs text-(--rs-neutral-grey-500) truncate">
+                            {profileUser.username} · {profileUser.email}
+                          </p>
+                          {(isSelf ? profileUser.jobTitle : editForm.jobTitle) && (
+                            <p className="text-xs text-(--rs-neutral-grey-400) truncate">
+                              {isSelf ? profileUser.jobTitle : editForm.jobTitle}
+                            </p>
                           )}
                         </div>
-                      </Field>
-                      <Field label="Schedule start (PHT)">
-                        <input type="time" aria-label="Schedule start (PHT)" value={editForm.schedulePhtStart}
-                          onChange={e => setEditForm(f => ({ ...f, schedulePhtStart: e.target.value }))} className={inputCls} />
-                      </Field>
-                      <Field label="Schedule end (PHT)">
-                        <input type="time" aria-label="Schedule end (PHT)" value={editForm.schedulePhtEnd}
-                          onChange={e => setEditForm(f => ({ ...f, schedulePhtEnd: e.target.value }))} className={inputCls} />
-                      </Field>
-                      {pst && (
-                        <p className="sm:col-span-2 -mt-2 text-xs text-(--rs-neutral-grey-500)">
-                          Pacific time: <span className="font-medium tabular-nums">{pst.range} {pst.zone}</span>
-                        </p>
-                      )}
-                      <Field label="Date of Birth">
-                        <input type="date" aria-label="Birth date" value={editForm.dateOfBirth}
-                          onChange={e => setEditForm(f => ({ ...f, dateOfBirth: e.target.value }))} className={inputCls} />
-                      </Field>
-                      <Field label="Start Date">
-                        <input type="date" aria-label="Start date" value={editForm.startDate}
-                          onChange={e => setEditForm(f => ({ ...f, startDate: e.target.value }))} className={inputCls} />
-                      </Field>
-                      <Field label="End Date">
-                        <input type="date" aria-label="End date" value={editForm.endDate}
-                          onChange={e => setEditForm(f => ({ ...f, endDate: e.target.value }))} className={inputCls} />
-                      </Field>
-                      <div className="sm:col-span-2">
-                        <Field label="Google Drive File (link)">
-                          <input type="url" aria-label="Google Drive link" value={editForm.driveUrl}
-                            onChange={e => setEditForm(f => ({ ...f, driveUrl: e.target.value }))}
-                            placeholder="https://drive.google.com/…" className={inputCls} />
-                        </Field>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!isSelf && profileUser.isActive && normalizeRole(profileUser.role) !== 'admin' && (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 gap-1.5 px-2.5 text-xs"
+                                  onClick={() => handleImpersonate(profileUser)}
+                                />
+                              }
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              View as
+                            </TooltipTrigger>
+                            <TooltipContent>Preview portal as {profileUser.name}</TooltipContent>
+                          </Tooltip>
+                        )}
+                        {isSelf ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                            {profileUser.isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setEditForm((f) => ({ ...f, isActive: !f.isActive }))}
+                            title="Click to toggle active status"
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors ${
+                              editForm.isActive
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                : 'border-(--rs-neutral-grey-300) bg-(--rs-neutral-grey-100) text-(--rs-neutral-grey-600) hover:bg-(--rs-neutral-grey-200)'
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                editForm.isActive ? 'bg-emerald-500' : 'bg-(--rs-neutral-grey-400)'
+                              }`}
+                            />
+                            {editForm.isActive ? 'Active' : 'Inactive'}
+                          </button>
+                        )}
+                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-xs font-medium ${roleBadgeCls}`}>
+                          {roleDisplayLabel(isSelf ? profileUser.role : editForm.role)}
+                        </span>
                       </div>
                     </div>
-                    <DialogFooter>
-                      <Button variant="ghost" onClick={closeProfile} disabled={saving}>Cancel</Button>
-                      <Button onClick={saveProfile} disabled={saving} className="gap-2">
-                        {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-                        {saving ? 'Saving…' : 'Save'}
+
+                    {error && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-700">
+                        {error}
+                      </div>
+                    )}
+
+                    {isSelf ? (
+                      <div className="space-y-4">
+                        <div className="rounded-xl border border-(--rs-neutral-grey-200) bg-white p-4 grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
+                          <div>
+                            <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-(--rs-neutral-grey-400)">
+                              Role
+                            </p>
+                            <select
+                              value={editForm.role}
+                              onChange={(e) => setEditForm((f) => ({ ...f, role: e.target.value }))}
+                              aria-label="Your role"
+                              className={MODAL_INPUT_CLS}
+                            >
+                              {ROLE_OPTIONS.map((r) => (
+                                <option key={r} value={r}>
+                                  {roleDisplayLabel(r)}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <ProfileField label="Department" value={profileUser.team ?? '—'} />
+                          <ProfileField label="Location" value={profileUser.location ?? '—'} />
+                          <ProfileField label="Member Code" value={profileUser.memberCode ?? '—'} />
+                          <ProfileField label="Approved Hours per Week" value={`${profileUser.approvedHoursPerWeek} hrs`} />
+                          <ProfileField label="Status" value={profileUser.isActive ? 'Active' : 'Inactive'} />
+                          <ProfileField
+                            label="Schedule (PHT)"
+                            value={
+                              formatPhtRange12h(profileUser.schedulePhtStart, profileUser.schedulePhtEnd) || '—'
+                            }
+                          />
+                          <ProfileField label="Schedule (PST)" value={pst ? `${pst.range} ${pst.zone}` : '—'} />
+                          <ProfileField
+                            label="Date of Birth"
+                            value={profileUser.dateOfBirth ? fmtDate(profileUser.dateOfBirth) : '—'}
+                          />
+                          <ProfileField
+                            label="Start Date"
+                            value={profileUser.startDate ? fmtDate(profileUser.startDate) : '—'}
+                          />
+                          <ProfileField
+                            label="End Date"
+                            value={
+                              profileUser.endDateAutoRenew
+                                ? 'Auto-renews monthly'
+                                : profileUser.endDate
+                                  ? fmtDate(profileUser.endDate)
+                                  : '—'
+                            }
+                          />
+                          <ProfileField
+                            label="Hourly Rate (USD)"
+                            value={profileUser.hourlyRateUsd != null ? `$ ${formatUsd(profileUser.hourlyRateUsd)}` : '—'}
+                          />
+                        </div>
+                        <p className="text-xs text-(--rs-neutral-grey-500)">
+                          Only your role and photo are editable here — use My Profile for everything else.
+                        </p>
+                      </div>
+                    ) : (
+                      <UserProfileFormSections
+                        mode="edit"
+                        values={editForm}
+                        onChange={(key, value) => setEditForm((f) => ({ ...f, [key]: value }))}
+                        leadOptions={leadOptions}
+                        documents={profileUser.documents}
+                        onAddFiles={handleEditAddFiles}
+                        onRemoveDocument={handleRemoveDocument}
+                        onOpenDocument={handleOpenDocument}
+                        onRemoveLegacyDriveUrl={() => setEditForm((f) => ({ ...f, driveUrl: '' }))}
+                        uploadingDocs={uploadingDocs}
+                        removingDocId={removingDocId}
+                        docError={docError}
+                        originalEmail={profileUser.email}
+                        originalApiAccessEnabled={profileUser.apiAccessEnabled}
+                        toolAccess={profileUser.toolAccess}
+                        onToolAccessChange={(nextTools) => updateUserToolAccess(profileUser, nextTools)}
+                        toolAccessSaveMode="auto"
+                      />
+                    )}
+                  </div>
+
+                  <DialogFooter className="mt-0 border-t border-(--rs-neutral-grey-100) bg-white px-6 py-3.5">
+                    <Button variant="outline" onClick={closeProfile} disabled={saving}>
+                      Cancel
+                    </Button>
+                    {isSelf ? (
+                      <Button
+                        onClick={saveOwnRole}
+                        disabled={saving || (editForm.role === profileUser.role && !pendingPhoto)}
+                        className="gap-2"
+                      >
+                        {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                        {saving ? 'Saving…' : 'Save Changes'}
                       </Button>
-                    </DialogFooter>
-                  </>
-                )}
-              </>
-            );
-          })()}
-        </DialogContent>
-      </Dialog>
+                    ) : (
+                      <Button onClick={saveProfile} disabled={saving} className="gap-2">
+                        {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                        {saving ? 'Saving…' : 'Save Changes'}
+                      </Button>
+                    )}
+                  </DialogFooter>
+                </>
+              );
+            })()}
+          </DialogContent>
+        </Dialog>
 
-      <SendSetupEmailDialog
-        user={setupEmailUser}
-        open={setupEmailUser !== null}
-        onOpenChange={(o) => { if (!o) setSetupEmailUser(null); }}
-        onSent={markSetupSent}
-      />
+        <SendSetupEmailDialog
+          user={setupEmailUser}
+          open={setupEmailUser !== null}
+          onOpenChange={(o) => { if (!o) setSetupEmailUser(null); }}
+          onSent={markSetupSent}
+        />
 
-      <ConfirmDialog
-        open={pendingRemove !== null}
-        onOpenChange={(o) => { if (!o) setPendingRemove(null); }}
-        destructive
-        loading={togglingActive}
-        title="Remove this user?"
-        description={
-          pendingRemove
-            ? `${pendingRemove.name} will be deactivated — they won't be able to sign in, and they'll be removed from every project they're a member of or assigned work in. Their other data is preserved, and you can restore them anytime.`
-            : ''
-        }
-        confirmLabel="Remove user"
-        onConfirm={() => { if (pendingRemove) void setActive(pendingRemove, false); }}
-      />
-    </div>
+        <ConfirmDialog
+          open={pendingRemove !== null}
+          onOpenChange={(o) => { if (!o) setPendingRemove(null); }}
+          destructive
+          loading={togglingActive}
+          title="Remove this user?"
+          description={
+            pendingRemove
+              ? `${pendingRemove.name} will be deactivated — they won't be able to sign in, and they'll be removed from every project they're a member of or assigned work in. Their other data is preserved, and you can restore them anytime.`
+              : ''
+          }
+          confirmLabel="Remove user"
+          onConfirm={() => { if (pendingRemove) void setActive(pendingRemove, false); }}
+        />
+      </div>
+    </TooltipProvider>
   );
 }
 
-const inputCls = 'w-full rounded-lg border border-(--rs-neutral-grey-300) bg-white px-3 py-2 text-sm outline-none focus:border-(--rs-primary-400) focus:ring-2 focus:ring-(--rs-primary-100)';
-
-function Field({ label, required, children }: { label: string; required?: boolean; children: React.ReactNode }) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-(--rs-neutral-grey-700)">
-        {label}{required && <span className="text-red-500 ml-0.5">*</span>}
-      </label>
-      {children}
-    </div>
-  );
-}
-
-// Reports To (single, empty = founder by default) + Also Reports To (multi)
-// + whether the org chart hides this person.
-function LeadFields({ options, reportsTo, also, onChange, hidden, onHiddenChange }: {
-  options: UserRow[];
-  reportsTo: string;
-  also: number[];
-  onChange: (reportsTo: string, also: number[]) => void;
-  hidden: boolean;
-  onHiddenChange: (hidden: boolean) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Field label="Reports To">
-        <select value={reportsTo} onChange={e => onChange(e.target.value, also)} aria-label="Reports to" className={inputCls}>
-          <option value="">Robbie Galoso (default)</option>
-          {options.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
-        </select>
-      </Field>
-      <Field label="Also Reports To">
-        <div className="relative">
-          <button type="button" onClick={() => setOpen(o => !o)} aria-label="Also reports to"
-            className={`${inputCls} flex items-center justify-between gap-2 text-left`}>
-            <span className="truncate">
-              {options.filter(u => also.includes(u.id)).map(u => u.name).join(', ') || 'None'}
-            </span>
-            <ChevronDown className="w-4 h-4 shrink-0 text-(--rs-neutral-grey-500)" />
-          </button>
-          {open && (
-            <>
-              <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-              <div className="absolute z-20 mt-1 w-full max-h-48 overflow-y-auto rounded-xl border border-(--rs-neutral-grey-200) bg-white shadow-lg p-1">
-                {options.map(u => (
-                  <label key={u.id} className="flex items-center gap-2.5 px-2 py-1 rounded hover:bg-(--rs-neutral-grey-50) cursor-pointer text-sm text-(--rs-neutral-grey-700)">
-                    <input type="checkbox" checked={also.includes(u.id)}
-                      onChange={e => onChange(reportsTo, e.target.checked ? [...also, u.id] : also.filter(id => id !== u.id))}
-                      className="w-4 h-4 rounded accent-(--rs-primary-500)" />
-                    {u.name}
-                  </label>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-      </Field>
-      <label className="sm:col-span-2 flex items-center gap-2.5 text-sm text-(--rs-neutral-grey-700) cursor-pointer">
-        <input type="checkbox" checked={hidden} onChange={e => onHiddenChange(e.target.checked)}
-          className="w-4 h-4 rounded accent-(--rs-primary-500)" />
-        Hide from org chart
-        <span className="text-xs text-(--rs-neutral-grey-400)">— still an active portal user</span>
-      </label>
-    </>
-  );
-}
-
-// One label/value pair in the profile popup.
 function ProfileField({ label, value }: { label: string; value: string }) {
   return (
     <div>
@@ -1581,8 +2020,14 @@ function ProfileField({ label, value }: { label: string; value: string }) {
   );
 }
 
-// Clickable column header — toggles ascending ↔ descending sort on its key.
-function SortableTh({ label, k, sort, onSort, width, align = 'left' }: {
+function SortableTh({
+  label,
+  k,
+  sort,
+  onSort,
+  width,
+  align = 'left',
+}: {
   label: string;
   k: SortKey;
   sort: { key: SortKey; dir: SortDir };
@@ -1598,12 +2043,12 @@ function SortableTh({ label, k, sort, onSort, width, align = 'left' }: {
       <button
         type="button"
         onClick={() => onSort(k)}
-        className="inline-flex items-center gap-1 font-semibold text-(--rs-neutral-grey-600) hover:text-(--rs-neutral-grey-900) transition-colors"
+        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap font-semibold text-(--rs-neutral-grey-600) transition-colors hover:text-(--rs-neutral-grey-900)"
         title={`Sort by ${label} (${active && sort.dir === 'asc' ? 'descending' : 'ascending'})`}
         aria-label={`Sort by ${label}`}
       >
         <span>{label}</span>
-        <Icon className={`w-3.5 h-3.5 ${active ? 'text-(--rs-primary-500)' : 'text-(--rs-neutral-grey-300)'}`} />
+        <Icon className={`h-3.5 w-3.5 ${active ? 'text-(--rs-primary-500)' : 'text-(--rs-neutral-grey-300)'}`} />
       </button>
     </th>
   );

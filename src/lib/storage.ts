@@ -23,6 +23,7 @@ const LEARNING_BUCKET  = process.env.SUPABASE_LEARNING_BUCKET  ?? 'learning-cont
 const TASK_IMAGE_BUCKET = process.env.SUPABASE_TASK_IMAGES_BUCKET ?? 'task-images';
 const TIMESHEET_DOCS_BUCKET = process.env.SUPABASE_TIMESHEET_DOCS_BUCKET ?? 'timesheet-edit-docs';
 const USER_PHOTOS_BUCKET = process.env.SUPABASE_USER_PHOTOS_BUCKET ?? 'user-photos';
+const USER_DOCUMENTS_BUCKET = process.env.SUPABASE_USER_DOCUMENTS_BUCKET ?? 'user-documents';
 
 // 1y — long enough that the signed URL doesn't expire mid-pipeline. Recruiters
 // who want to share externally should re-sign just before sharing.
@@ -213,6 +214,20 @@ export function isIssuedPreEmploymentPath(path: string, candidateId: number, kin
   return re.test(path);
 }
 
+export function userDocumentPath(args: {
+  userId:    number;
+  fileName:  string;
+  extension: string;
+  now?:      number;
+}): string {
+  return `users/${args.userId}/documents/${uniqueSuffix(args.now ?? Date.now())}-${slugify(args.fileName.replace(/\.[^.]+$/, ''))}.${args.extension}`;
+}
+
+export function isIssuedUserDocumentPath(path: string, userId: number): boolean {
+  const re = new RegExp(`^users/${userId}/documents/${UNIQUE}-${SLUG}\\.[a-z0-9]+$`);
+  return re.test(path);
+}
+
 // ── Upload check value ─────────────────────────────────────────────────────
 // prepare signs (path, record id, doc type, user id, expiry) with HMAC-SHA256;
 // record only accepts a path whose check value verifies. The key is derived
@@ -255,6 +270,7 @@ export function verifyUploadCheck(check: unknown, fields: UploadCheckFields, now
 const DIRECT_UPLOAD_BUCKETS: Record<UploadPolicy, string> = {
   onboarder_document:      ONBOARDER_BUCKET,
   pre_employment_document: CANDIDATE_PREEMPLOYMENT_BUCKET,
+  user_document:           USER_DOCUMENTS_BUCKET,
 };
 
 /**
@@ -293,9 +309,36 @@ export async function createPreEmploymentUploadUrl(args: {
   return { bucket: CANDIDATE_PREEMPLOYMENT_BUCKET, path, token: data.token, check };
 }
 
+export async function createUserDocumentUploadUrl(args: {
+  targetUserId: number;
+  fileName:     string;
+  extension:    string;
+  actorId:      number;
+}): Promise<DirectUploadTicket> {
+  const path = userDocumentPath({ userId: args.targetUserId, fileName: args.fileName, extension: args.extension });
+  const admin = createAdminClient();
+  const { data, error } = await admin.storage.from(USER_DOCUMENTS_BUCKET).createSignedUploadUrl(path, { upsert: false });
+  if (error || !data) throw new Error(`Could not start the upload: ${error?.message ?? 'unknown'}`);
+  const check = signUploadCheck({ path, recordId: args.targetUserId, kind: 'user_document', userId: args.actorId });
+  return { bucket: USER_DOCUMENTS_BUCKET, path, token: data.token, check };
+}
+
+/** Short-lived signed URL (1h) for an admin opening a user's uploaded document. */
+export async function signUserDocument(path: string): Promise<string | null> {
+  const admin = createAdminClient();
+  const { data } = await admin.storage.from(USER_DOCUMENTS_BUCKET).createSignedUrl(path, 60 * 60);
+  return data?.signedUrl ?? null;
+}
+
+export async function removeUserDocument(path: string): Promise<void> {
+  const admin = createAdminClient();
+  const { error } = await admin.storage.from(USER_DOCUMENTS_BUCKET).remove([path]);
+  if (error) console.error('[user-documents] storage cleanup failed:', path, error.message);
+}
+
 /** Refuse a path that is already recorded in the given documents table. */
 export async function assertPathNotRecorded(
-  table: 'onboarder_documents' | 'candidate_pre_employment_documents',
+  table: 'onboarder_documents' | 'candidate_pre_employment_documents' | 'user_documents',
   path: string,
 ): Promise<void> {
   const { data, error } = await createAdminClient().from(table).select('id').eq('storage_path', path).maybeSingle();
