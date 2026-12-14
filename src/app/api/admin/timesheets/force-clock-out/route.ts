@@ -10,7 +10,7 @@ export const runtime = 'nodejs';
 // Admin-only — clock out a specific user's open session.
 // Body: { userId: number, clockedOutAt?: ISO string }   // default: now
 export const POST = route(async (req: Request) => {
-  await requireAdmin();
+  const adminSession = await requireAdmin();
 
   let body: { userId?: number; clockedOutAt?: string };
   try {
@@ -58,15 +58,22 @@ export const POST = route(async (req: Request) => {
   ]);
   const { isOvertime, overtimeSeconds } = computeOvertime(weekSecondsBefore, durationSeconds, baseSeconds);
 
-  const { error } = await admin
+  const coreUpdate = {
+    clocked_out_at:   outDate.toISOString(),
+    duration_seconds: durationSeconds,
+    is_overtime:      isOvertime ? 1 : 0,
+    overtime_seconds: isOvertime ? overtimeSeconds : null,
+  };
+
+  let { error } = await admin
     .from('timesheets')
-    .update({
-      clocked_out_at:  outDate.toISOString(),
-      duration_seconds: durationSeconds,
-      is_overtime:      isOvertime ? 1 : 0,
-      overtime_seconds: isOvertime ? overtimeSeconds : null,
-    })
+    .update({ ...coreUpdate, clock_out_source: 'admin', clock_out_actor_id: adminSession.id })
     .eq('id', open.id);
+
+  if (error) {
+    // Pre-migration fallback if clock_out_source / clock_out_actor_id are absent.
+    ({ error } = await admin.from('timesheets').update(coreUpdate).eq('id', open.id));
+  }
 
   if (error) {
     return NextResponse.json({ error: `Force clock-out failed: ${error.message}` }, { status: 500 });

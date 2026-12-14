@@ -66,6 +66,23 @@ export const timesheets = pgTable('timesheets', {
   // Audit trail: who last admin-edited this session and when (null = never edited).
   editedBy:        integer('edited_by'),
   editedAt:        text('edited_at'),
+  // Clock-in / clock-out telemetry (nullable; see drizzle/0027_clock_telemetry.sql).
+  clockInIp:          text('clock_in_ip'),
+  clockInCountry:     text('clock_in_country'),
+  clockInRegion:      text('clock_in_region'),
+  clockInCity:        text('clock_in_city'),
+  clockInDeviceType:  text('clock_in_device_type'),
+  clockInBrowser:     text('clock_in_browser'),
+  clockInOs:          text('clock_in_os'),
+  clockOutIp:         text('clock_out_ip'),
+  clockOutCountry:    text('clock_out_country'),
+  clockOutRegion:     text('clock_out_region'),
+  clockOutCity:       text('clock_out_city'),
+  clockOutDeviceType: text('clock_out_device_type'),
+  clockOutBrowser:    text('clock_out_browser'),
+  clockOutOs:         text('clock_out_os'),
+  clockOutSource:     text('clock_out_source'),
+  clockOutActorId:    integer('clock_out_actor_id').references(() => users.id, { onDelete: 'set null' }),
   createdAt:       text('created_at').default(sql`CURRENT_TIMESTAMP`),
 }, (t) => [
   index('timesheets_user_idx').on(t.userId),
