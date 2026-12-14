@@ -10,28 +10,31 @@
 export const MAX_DIRECT_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const MAX_DIRECT_UPLOAD_LABEL = '25 MB';
 
-export type UploadPolicy = 'onboarder_document' | 'pre_employment_document';
+export type UploadPolicy = 'onboarder_document' | 'pre_employment_document' | 'user_document';
 
 const PDF  = 'application/pdf';
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
+const STANDARD_DOCUMENT_TYPES: Record<string, string> = {
+  pdf:  PDF,
+  docx: DOCX,
+  png:  'image/png',
+  jpg:  'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif:  'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+};
+
 // Extension -> canonical MIME type the object is stored with.
 const POLICY_TYPES: Record<UploadPolicy, Record<string, string>> = {
-  onboarder_document: {
-    pdf:  PDF,
-    docx: DOCX,
-    png:  'image/png',
-    jpg:  'image/jpeg',
-    jpeg: 'image/jpeg',
-    webp: 'image/webp',
-    gif:  'image/gif',
-    heic: 'image/heic',
-    heif: 'image/heif',
-  },
+  onboarder_document: STANDARD_DOCUMENT_TYPES,
   pre_employment_document: {
     pdf:  PDF,
     docx: DOCX,
   },
+  user_document: STANDARD_DOCUMENT_TYPES,
 };
 
 // Browser-reported MIME aliases that are fine for a given canonical type.
@@ -44,6 +47,7 @@ const MIME_ALIASES: Record<string, string[]> = {
 export const POLICY_HINT: Record<UploadPolicy, string> = {
   onboarder_document:      'PDF, image (JPG, PNG, WebP, GIF, HEIC) or DOCX',
   pre_employment_document: 'PDF or DOCX',
+  user_document:           'PDF, image (JPG, PNG, WebP, GIF, HEIC) or DOCX',
 };
 
 export type UploadFileMeta = { name: string; size: number; type: string };

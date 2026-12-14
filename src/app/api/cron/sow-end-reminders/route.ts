@@ -18,6 +18,7 @@ const DEFAULT_TO = 'hr@romega-solutions.com';
 type UserRow = {
   id: number; name: string | null; email: string | null; role: string | null;
   team: string | null; is_active: number | null; end_date: string | null;
+  end_date_auto_renew?: boolean | null;
 };
 
 // GET /api/cron/sow-end-reminders
@@ -39,7 +40,7 @@ export const GET = route(async (req: Request) => {
 
   const sb = createAdminClient();
   const [{ data: users, error: usersErr }, { data: reporting }] = await Promise.all([
-    sb.from('users').select('id, name, email, role, team, is_active, end_date'),
+    sb.from('users').select('id, name, email, role, team, is_active, end_date, end_date_auto_renew'),
     sb.from('user_reporting').select('user_id, reports_to_user_id'),
   ]);
   if (usersErr) {
@@ -56,7 +57,7 @@ export const GET = route(async (req: Request) => {
   const founderId = findFounderId(all.map(u => ({ id: u.id, role: u.role, isActive: Boolean(u.is_active) })));
   const hrAdminIds = all.filter(u => u.is_active && u.role === 'admin' && isHrTeam(u.team)).map(u => u.id);
 
-  const candidates = all.filter(u => u.is_active && parseIsoDate(u.end_date) != null);
+  const candidates = all.filter(u => u.is_active && !u.end_date_auto_renew && parseIsoDate(u.end_date) != null);
 
   // Existing rows for these users (dedupe), keyed by "userId|endDate".
   const recorded = new Map<string, Set<number>>();

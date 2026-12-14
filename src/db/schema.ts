@@ -15,10 +15,12 @@ export const users = pgTable('users', {
   // Personnel info (all optional). Dates stored as 'YYYY-MM-DD' text to match
   // the rest of the schema's date handling. driveUrl = a Google Drive link to
   // the person's HR/personnel folder, surfaced as a clickable file icon.
-  dateOfBirth:   text('date_of_birth'),
-  startDate:     text('start_date'),
-  endDate:       text('end_date'),
-  driveUrl:      text('drive_url'),
+  dateOfBirth:      text('date_of_birth'),
+  location:         text('location'),
+  startDate:        text('start_date'),
+  endDate:          text('end_date'),
+  endDateAutoRenew: boolean('end_date_auto_renew').notNull().default(false),
+  driveUrl:         text('drive_url'),
   hourlyRateUsd: numeric('hourly_rate_usd', { precision: 10, scale: 2 }),
   // Weekly allotted hours — the per-user BASE for the overtime allowance/cap
   // (allowance = approvedHoursPerWeek + admin-approved grants). Default 15 keeps
@@ -1008,3 +1010,22 @@ export const toolUsageEvents = pgTable('tool_usage_events', {
   check('tool_usage_events_path_check', sql`length(${t.path}) BETWEEN 1 AND 255`),
   check('tool_usage_events_device_type_check', sql`${t.deviceType} IN ('desktop', 'mobile', 'tablet', 'unknown')`),
 ]).enableRLS();
+
+// ── User Management Uploaded Documents (drizzle/0026) ─────────────────────
+// Personnel files (IDs, contracts, etc.) stored in the private `user-documents`
+// Supabase Storage bucket and surfaced as removable chips in User Management.
+export const userDocuments = pgTable('user_documents', {
+  id:          serial('id').primaryKey(),
+  userId:      integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  fileName:    text('file_name').notNull(),
+  storagePath: text('storage_path').notNull().unique(),
+  mimeType:    text('mime_type').notNull(),
+  sizeBytes:   integer('size_bytes').notNull(),
+  uploadedBy:  integer('uploaded_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt:   timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+}, (t) => [
+  index('user_documents_user_idx').on(t.userId, t.createdAt.desc()),
+  check('user_documents_file_name_check', sql`length(${t.fileName}) BETWEEN 1 AND 255`),
+  check('user_documents_size_bytes_check', sql`${t.sizeBytes} > 0`),
+]).enableRLS();
+

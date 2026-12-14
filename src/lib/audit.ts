@@ -13,6 +13,8 @@ export type AuditAction =
   | 'user.identity_changed'
   | 'user.reporting_changed'
   | 'user.photo_changed'
+  | 'user.document_uploaded'
+  | 'user.document_removed'
   | 'user.updated'
   | 'api_key.created'
   | 'api_key.rotated'
@@ -55,11 +57,13 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   email:                'Email',
   jobTitle:             'Job title',
   team:                 'Team',
+  location:             'Location',
   memberCode:           'Member code',
   hourlyRateUsd:        'Hourly rate',
   dateOfBirth:          'Birth date',
   startDate:            'Start date',
   endDate:              'End date',
+  endDateAutoRenew:     'Auto-renew end date',
   driveUrl:             'Drive folder',
   approvedHoursPerWeek: 'Approved hours per week',
   schedulePhtStart:     'Schedule start (PHT)',
@@ -88,11 +92,13 @@ export function isPrivateAuditField(field: string): boolean {
 // a user edit can change, keyed by the name the audit details use.
 export const USER_PATCH_FIELD_COLUMNS = {
   team:                 'team',
+  location:             'location',
   memberCode:           'member_code',
   hourlyRateUsd:        'hourly_rate_usd',
   dateOfBirth:          'date_of_birth',
   startDate:            'start_date',
   endDate:              'end_date',
+  endDateAutoRenew:     'end_date_auto_renew',
   driveUrl:             'drive_url',
   approvedHoursPerWeek: 'approved_hours_per_week',
   schedulePhtStart:     'schedule_pht_start',
@@ -253,6 +259,7 @@ function displayValue(field: string, v: unknown, nameOf: (id: number) => string 
   if (field === 'isActive') return Number(v) === 1 || v === true ? 'Active' : 'Inactive';
   if (field === 'apiAccessEnabled') return v === true || Number(v) === 1 ? 'Enabled' : 'Disabled';
   if (field === 'orgChartHidden') return v === true || Number(v) === 1 ? 'Yes' : 'No';
+  if (field === 'endDateAutoRenew') return v === true || Number(v) === 1 ? 'Auto-renew monthly' : 'Fixed date';
   if (Array.isArray(v)) return v.map(String).join(', ');
   if (isRecord(v)) return JSON.stringify(v);
   return String(v);
@@ -305,6 +312,14 @@ export function describeAudit(action: string, details: Record<string, unknown> |
     }
     case 'user.reporting_changed': return "Changed a user's reporting line";
     case 'user.photo_changed':     return "Changed a user's photo";
+    case 'user.document_uploaded': {
+      const fileName = typeof details?.fileName === 'string' && details.fileName ? details.fileName : null;
+      return fileName ? `Uploaded a user document (${fileName})` : 'Uploaded a user document';
+    }
+    case 'user.document_removed': {
+      const fileName = typeof details?.fileName === 'string' && details.fileName ? details.fileName : null;
+      return fileName ? `Removed a user document (${fileName})` : 'Removed a user document';
+    }
     case 'user.updated': {
       const fields = Object.keys(auditFieldChanges(action, details))
         .map((k) => lowerFirst(AUDIT_FIELD_LABELS[k] ?? k));

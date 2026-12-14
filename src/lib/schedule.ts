@@ -41,6 +41,21 @@ export function formatPhtRange(start: string | null | undefined, end: string | n
   return `${start} - ${end}`;
 }
 
+function formatHhmm12h(hhmm: string): string {
+  if (!isHhmm(hhmm)) return hhmm;
+  const [hRaw, m] = hhmm.split(':');
+  const h24 = Number(hRaw);
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${m} ${suffix}`;
+}
+
+/** "08:30 PM - 12:30 AM PHT" from two PHT 24-hour endpoints, or '' when either is missing. */
+export function formatPhtRange12h(start: string | null | undefined, end: string | null | undefined): string {
+  if (!start || !end) return '';
+  return `${formatHhmm12h(start)} - ${formatHhmm12h(end)} PHT`;
+}
+
 /**
  * The Pacific range + zone for display ("05:00 - 08:00", "PST"), or null when
  * either PHT endpoint is missing or malformed. Each endpoint is converted with
