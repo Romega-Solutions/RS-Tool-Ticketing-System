@@ -4,12 +4,13 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Loader2, CheckSquare, FileText, Clock, CalendarCheck, BellRing, ShieldCheck,
   Activity as ActivityIcon, Search, Users as UsersIcon, ChevronDown,
-  LogIn, LogOut, MessageSquare, Download, MapPin, Monitor, Smartphone, Tablet,
+  LogIn, LogOut, MessageSquare, Download, MapPin, Monitor, Smartphone, Tablet, Globe,
 } from 'lucide-react';
 import { roleLabel, type AppRole } from '@/lib/rbac';
 import {
   formatRelativeTime,
   formatManilaDateTime,
+  formatManilaShortDateTime,
   type ActivityChange,
   type ActivityType,
 } from '@/lib/activity';
@@ -40,6 +41,10 @@ interface ActivityItem {
   projectId?: number | null;
   commentExcerpt?: string | null;
   sessionEvent?: 'login' | 'logout';
+  clockEvent?: 'in' | 'out';
+  clockSource?: 'user' | 'auto' | 'admin' | null;
+  clockActorName?: string | null;
+  ip?: string | null;
   location?: string | null;
   deviceType?: DeviceType;
   browser?: string | null;
@@ -132,12 +137,18 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
   const changes = item.type === 'comment' && item.commentExcerpt
     ? (item.changes ?? []).filter((c) => c.field !== 'comment')
     : (item.changes ?? []);
-  const deviceSummary = item.type === 'session'
+  const hasTelemetry = item.type === 'session' || item.type === 'clock';
+  const deviceSummary = hasTelemetry
     ? formatDeviceSummary({ deviceType: item.deviceType, browser: item.browser, os: item.os })
     : null;
-  const browserOs = item.type === 'session'
+  const browserOs = hasTelemetry
     ? formatBrowserOs({ browser: item.browser, os: item.os })
     : null;
+  const clockSourceBadge = item.type === 'clock' && item.clockSource === 'auto'
+    ? 'Auto clock-out'
+    : item.type === 'clock' && item.clockSource === 'admin'
+      ? (item.clockActorName ? `Forced by ${item.clockActorName}` : 'Forced by Admin')
+      : null;
 
   return (
     <li>
@@ -170,16 +181,27 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
                 )}
               </>
             )}
-            {item.type === 'session' && item.location && (
+            {hasTelemetry && item.location && (
               <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 font-medium text-sky-700">
                 <MapPin className="h-3 w-3" aria-hidden />
                 {item.location}
               </span>
             )}
-            {item.type === 'session' && deviceSummary && (
+            {hasTelemetry && deviceSummary && (
               <span className="inline-flex items-center gap-1 rounded bg-(--rs-neutral-grey-100) px-1.5 py-0.5 font-medium text-(--rs-neutral-grey-600)">
                 <DeviceIcon deviceType={item.deviceType} />
                 {deviceSummary}
+              </span>
+            )}
+            {hasTelemetry && item.ip && (
+              <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono font-medium text-slate-700">
+                <Globe className="h-3 w-3" aria-hidden />
+                {item.ip}
+              </span>
+            )}
+            {clockSourceBadge && (
+              <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700">
+                {clockSourceBadge}
               </span>
             )}
             {item.type === 'comment' && item.project && (
@@ -189,9 +211,14 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
             )}
           </div>
         </div>
-        <span className="shrink-0 text-xs text-(--rs-neutral-grey-400) tabular-nums" title={formatManilaDateTime(item.at)}>
-          {formatRelativeTime(item.at)}
-        </span>
+        <div className="shrink-0 text-right tabular-nums" title={formatManilaDateTime(item.at)}>
+          <span className="block text-xs font-medium text-(--rs-neutral-grey-700)">
+            {formatManilaShortDateTime(item.at)}
+          </span>
+          <span className="block text-[11px] text-(--rs-neutral-grey-400)">
+            {formatRelativeTime(item.at)}
+          </span>
+        </div>
         <ChevronDown className={`h-4 w-4 shrink-0 text-(--rs-neutral-grey-400) transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
       </button>
       {open && (
@@ -203,6 +230,22 @@ function ActivityRow({ item, selectedUserId }: { item: ActivityItem; selectedUse
               <>
                 <dt className="text-(--rs-neutral-grey-500)">Event</dt>
                 <dd>{item.sessionEvent === 'logout' ? 'Signed out' : 'Signed in'}</dd>
+              </>
+            )}
+            {item.type === 'clock' && (
+              <>
+                <dt className="text-(--rs-neutral-grey-500)">{clockSourceBadge ? 'Source' : 'Event'}</dt>
+                <dd>{clockSourceBadge ?? (item.clockEvent === 'out' ? 'Clocked out' : 'Clocked in')}</dd>
+              </>
+            )}
+            {hasTelemetry && (
+              <>
+                {item.ip && (
+                  <>
+                    <dt className="text-(--rs-neutral-grey-500)">IP</dt>
+                    <dd className="font-mono">{item.ip}</dd>
+                  </>
+                )}
                 {item.location && (
                   <>
                     <dt className="text-(--rs-neutral-grey-500)">Location</dt>
@@ -408,7 +451,7 @@ export function UserActivityPanel({ users }: { users: UserRow[] }) {
       project: a.project ?? '',
       work_item: a.workItem ?? '',
       location: a.location ?? '',
-      device: a.type === 'session' ? formatDeviceLabel(a.deviceType) : '',
+      device: (a.type === 'session' || a.type === 'clock') && a.deviceType ? formatDeviceLabel(a.deviceType) : '',
       browser: a.browser ?? '',
       os: a.os ?? '',
       target_user: a.targetUserName ?? '',

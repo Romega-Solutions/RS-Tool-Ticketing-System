@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildClockInTelemetry,
+  buildClockOutTelemetry,
   extractGeoFromHeaders,
   formatBrowserOs,
   formatDeviceLabel,
@@ -40,6 +42,15 @@ describe('extractGeoFromHeaders', () => {
     });
 
     expect(extractGeoFromHeaders(new Headers({ 'cf-ipcountry': 'XX' })).country).toBeNull();
+  });
+
+  it('prefers x-vercel-forwarded-for over spoofed x-forwarded-for', () => {
+    const headers = new Headers({
+      'x-vercel-forwarded-for': '203.0.113.50, 10.0.0.2',
+      'x-real-ip': '198.51.100.2',
+      'x-forwarded-for': '192.0.2.99',
+    });
+    expect(extractGeoFromHeaders(headers).ip).toBe('203.0.113.50');
   });
 });
 
@@ -86,6 +97,59 @@ describe('parseClientTelemetry', () => {
       'user-agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0',
     }));
     expect(linuxFx).toEqual({ deviceType: 'desktop', browser: 'Firefox 132', os: 'Linux' });
+
+    const vivaldi = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36 Vivaldi/7.0',
+    }));
+    expect(vivaldi).toEqual({ deviceType: 'desktop', browser: 'Vivaldi 7', os: 'Windows' });
+
+    const ddg = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 DuckDuckGo/5 Chrome/130.0.0.0 Mobile Safari/537.36',
+    }));
+    expect(ddg).toEqual({ deviceType: 'mobile', browser: 'DuckDuckGo 5', os: 'Android' });
+
+    const fbInApp = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 [FBAN/FBIOS;FBAV/480.0.0.1]',
+    }));
+    expect(fbInApp).toEqual({ deviceType: 'mobile', browser: 'Facebook 480', os: 'iOS' });
+
+    const igInApp = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (Linux; Android 14; Mobile) Instagram 350.0.0.1 Android Chrome/130.0.0.0 Mobile Safari/537.36',
+    }));
+    expect(igInApp).toEqual({ deviceType: 'mobile', browser: 'Instagram 350', os: 'Android' });
+  });
+
+  it('builds prefixed clock-in and clock-out telemetry payloads', () => {
+    const headers = new Headers({
+      'x-vercel-forwarded-for': '203.0.113.10',
+      'x-vercel-ip-country': 'PH',
+      'x-vercel-ip-country-region': '00',
+      'x-vercel-ip-city': 'Makati',
+      'sec-ch-ua': '"Google Chrome";v="132", "Chromium";v="132"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"macOS"',
+    });
+
+    expect(buildClockInTelemetry(headers)).toEqual({
+      clock_in_ip: '203.0.113.10',
+      clock_in_country: 'PH',
+      clock_in_region: '00',
+      clock_in_city: 'Makati',
+      clock_in_device_type: 'desktop',
+      clock_in_browser: 'Chrome 132',
+      clock_in_os: 'macOS',
+    });
+
+    expect(buildClockOutTelemetry(headers)).toEqual({
+      clock_out_ip: '203.0.113.10',
+      clock_out_country: 'PH',
+      clock_out_region: '00',
+      clock_out_city: 'Makati',
+      clock_out_device_type: 'desktop',
+      clock_out_browser: 'Chrome 132',
+      clock_out_os: 'macOS',
+      clock_out_source: 'user',
+    });
   });
 });
 

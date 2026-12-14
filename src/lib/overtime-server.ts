@@ -137,6 +137,24 @@ export async function weeklyAllowanceForUsers(admin: Admin, userIds: number[], n
  * waiting for the daily cron: call it on any presence read and merely using the
  * app enforces the cap. It only writes when a session is genuinely over.
  */
+type AutoClosePayload = {
+  clocked_out_at: string;
+  duration_seconds: number;
+  is_overtime: number;
+  overtime_seconds: number | null;
+};
+
+async function closeTimesheetAuto(admin: Admin, rowId: number, coreUpdate: AutoClosePayload) {
+  const { error } = await admin
+    .from('timesheets')
+    .update({ ...coreUpdate, clock_out_source: 'auto' })
+    .eq('id', rowId);
+  if (!error) return null;
+  // Pre-migration fallback if clock_out_source is not yet present.
+  const fallback = await admin.from('timesheets').update(coreUpdate).eq('id', rowId);
+  return fallback.error;
+}
+
 export async function enforceUserOpenSession(
   admin: Admin,
   userId: number,
@@ -165,15 +183,12 @@ export async function enforceUserOpenSession(
   });
   if (!plan.close) return null;
 
-  const { error } = await admin
-    .from('timesheets')
-    .update({
-      clocked_out_at:   now.toISOString(),
-      duration_seconds: plan.durationSeconds,
-      is_overtime:      plan.isOvertime ? 1 : 0,
-      overtime_seconds: plan.overtimeSeconds,
-    })
-    .eq('id', open.id);
+  const error = await closeTimesheetAuto(admin, open.id as number, {
+    clocked_out_at:   now.toISOString(),
+    duration_seconds: plan.durationSeconds,
+    is_overtime:      plan.isOvertime ? 1 : 0,
+    overtime_seconds: plan.overtimeSeconds,
+  });
   if (error) {
     console.error('[enforceUserOpenSession] update failed:', error.message);
     return null;
@@ -245,15 +260,12 @@ export async function sweepOpenSessions(admin: Admin, now: Date): Promise<SweepR
       continue;
     }
 
-    const { error: upErr } = await admin
-      .from('timesheets')
-      .update({
-        clocked_out_at:   now.toISOString(),
-        duration_seconds: plan.durationSeconds,
-        is_overtime:      plan.isOvertime ? 1 : 0,
-        overtime_seconds: plan.overtimeSeconds,
-      })
-      .eq('id', row.id);
+    const upErr = await closeTimesheetAuto(admin, row.id, {
+      clocked_out_at:   now.toISOString(),
+      duration_seconds: plan.durationSeconds,
+      is_overtime:      plan.isOvertime ? 1 : 0,
+      overtime_seconds: plan.overtimeSeconds,
+    });
 
     if (upErr) {
       skipped.push({ userId: row.user_id, reason: `update failed: ${upErr.message}` });

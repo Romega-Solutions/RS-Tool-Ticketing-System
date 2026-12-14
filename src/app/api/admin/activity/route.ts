@@ -44,8 +44,12 @@ interface Activity {
   project?: string | null;
   projectId?: number | null;
   commentExcerpt?: string | null;
-  // Session entries (login/logout): sanitized geo & device metadata (never IP).
+  // Session & clock entries: IP/geo/device metadata (Admin-only endpoint).
   sessionEvent?: 'login' | 'logout';
+  clockEvent?: 'in' | 'out';
+  clockSource?: 'user' | 'auto' | 'admin' | null;
+  clockActorName?: string | null;
+  ip?: string | null;
   location?: string | null;
   deviceType?: DeviceType;
   browser?: string | null;
@@ -313,11 +317,11 @@ export const GET = route(async (req: Request) => {
 
   // Remaining sources are non-project-scoped; skip them when a project filter is active.
   if (filters.projectId == null) {
-    // 3. Login / logout session telemetry (never selects or returns raw IP).
+    // 3. Login / logout session telemetry (Admin-only endpoint).
     if (includeType('session')) {
       let sessQ = sb
         .from('user_session_events')
-        .select('id, user_id, event_type, country, region, city, device_type, browser, os, created_at')
+        .select('id, user_id, event_type, ip, country, region, city, device_type, browser, os, created_at')
         .order('created_at', { ascending: false })
         .limit(perSource);
       if (filters.userId != null) sessQ = sessQ.eq('user_id', filters.userId);
@@ -333,6 +337,7 @@ export const GET = route(async (req: Request) => {
           id: number;
           user_id: number;
           event_type: string;
+          ip?: string | null;
           country: string | null;
           region: string | null;
           city: string | null;
@@ -346,6 +351,7 @@ export const GET = route(async (req: Request) => {
           const sessionEvent: 'login' | 'logout' = isLogin ? 'login' : 'logout';
           add(s.user_id, `sess-${s.id}`, 'session', isLogin ? 'Signed in' : 'Signed out', s.created_at, {
             sessionEvent,
+            ip: s.ip ?? null,
             location: formatGeoLocation({ city: s.city, region: s.region, country: s.country }),
             deviceType: normalizeDeviceType(s.device_type),
             browser: s.browser ?? null,
@@ -373,21 +379,89 @@ export const GET = route(async (req: Request) => {
       }
     }
 
-    // 5. Clock in / clock out
+    // 5. Clock in / clock out (with optional IP/geo/device telemetry when 0027 columns exist)
     if (includeType('clock')) {
-      let tsQ = sb
-        .from('timesheets')
-        .select('id, user_id, clocked_in_at, clocked_out_at')
-        .order('clocked_in_at', { ascending: false })
-        .limit(perSource);
-      if (filters.userId != null) tsQ = tsQ.eq('user_id', filters.userId);
-      else if (matchingActorIds) tsQ = tsQ.in('user_id', matchingActorIds);
-      if (filters.fromIso) tsQ = tsQ.or(`clocked_in_at.gte.${filters.fromIso},clocked_out_at.gte.${filters.fromIso}`);
-      if (filters.toIso) tsQ = tsQ.lte('clocked_in_at', filters.toIso);
-      const { data: ts } = await tsQ;
-      for (const t of (ts ?? []) as { id: number; user_id: number; clocked_in_at: string | null; clocked_out_at: string | null }[]) {
-        add(t.user_id, `ts-in-${t.id}`, 'clock', 'Clocked in', t.clocked_in_at);
-        if (t.clocked_out_at) add(t.user_id, `ts-out-${t.id}`, 'clock', 'Clocked out', t.clocked_out_at);
+      const buildTsQuery = (cols: string) => {
+        let q = sb
+          .from('timesheets')
+          .select(cols)
+          .order('clocked_in_at', { ascending: false })
+          .limit(perSource);
+        if (filters.userId != null) q = q.eq('user_id', filters.userId);
+        else if (matchingActorIds) q = q.in('user_id', matchingActorIds);
+        if (filters.fromIso) q = q.or(`clocked_in_at.gte.${filters.fromIso},clocked_out_at.gte.${filters.fromIso}`);
+        if (filters.toIso) q = q.lte('clocked_in_at', filters.toIso);
+        return q;
+      };
+
+      const fullTsCols = 'id, user_id, clocked_in_at, clocked_out_at, clock_in_ip, clock_in_country, clock_in_region, clock_in_city, clock_in_device_type, clock_in_browser, clock_in_os, clock_out_ip, clock_out_country, clock_out_region, clock_out_city, clock_out_device_type, clock_out_browser, clock_out_os, clock_out_source, clock_out_actor_id';
+      const baseTsCols = 'id, user_id, clocked_in_at, clocked_out_at';
+
+      let { data: ts, error: tsErr } = await buildTsQuery(fullTsCols);
+      if (tsErr) {
+        ({ data: ts, error: tsErr } = await buildTsQuery(baseTsCols));
+      }
+
+      type TsRow = {
+        id: number;
+        user_id: number;
+        clocked_in_at: string | null;
+        clocked_out_at: string | null;
+        clock_in_ip?: string | null;
+        clock_in_country?: string | null;
+        clock_in_region?: string | null;
+        clock_in_city?: string | null;
+        clock_in_device_type?: string | null;
+        clock_in_browser?: string | null;
+        clock_in_os?: string | null;
+        clock_out_ip?: string | null;
+        clock_out_country?: string | null;
+        clock_out_region?: string | null;
+        clock_out_city?: string | null;
+        clock_out_device_type?: string | null;
+        clock_out_browser?: string | null;
+        clock_out_os?: string | null;
+        clock_out_source?: string | null;
+        clock_out_actor_id?: number | null;
+      };
+
+      for (const t of (ts ?? []) as unknown as TsRow[]) {
+        add(t.user_id, `ts-in-${t.id}`, 'clock', 'Clocked in', t.clocked_in_at, {
+          clockEvent: 'in',
+          ip: t.clock_in_ip ?? null,
+          location: formatGeoLocation({ city: t.clock_in_city, region: t.clock_in_region, country: t.clock_in_country }),
+          deviceType: t.clock_in_device_type ? normalizeDeviceType(t.clock_in_device_type) : undefined,
+          browser: t.clock_in_browser ?? null,
+          os: t.clock_in_os ?? null,
+        });
+
+        if (t.clocked_out_at) {
+          const src = t.clock_out_source === 'auto' || t.clock_out_source === 'admin' || t.clock_out_source === 'user'
+            ? t.clock_out_source
+            : null;
+          if (src === 'auto') {
+            add(t.user_id, `ts-out-${t.id}`, 'clock', 'Auto clocked out', t.clocked_out_at, {
+              clockEvent: 'out',
+              clockSource: 'auto',
+            });
+          } else if (src === 'admin') {
+            add(t.user_id, `ts-out-${t.id}`, 'clock', 'Clocked out by admin', t.clocked_out_at, {
+              clockEvent: 'out',
+              clockSource: 'admin',
+              clockActorName: t.clock_out_actor_id ? nameOf(t.clock_out_actor_id) : null,
+            });
+          } else {
+            add(t.user_id, `ts-out-${t.id}`, 'clock', 'Clocked out', t.clocked_out_at, {
+              clockEvent: 'out',
+              clockSource: src,
+              ip: t.clock_out_ip ?? null,
+              location: formatGeoLocation({ city: t.clock_out_city, region: t.clock_out_region, country: t.clock_out_country }),
+              deviceType: t.clock_out_device_type ? normalizeDeviceType(t.clock_out_device_type) : undefined,
+              browser: t.clock_out_browser ?? null,
+              os: t.clock_out_os ?? null,
+            });
+          }
+        }
       }
     }
 

@@ -5,6 +5,7 @@ import { decideClockInAllowed } from '@/lib/overtime-policy';
 import { weeklySecondsForUser, weeklyAllowanceForUser, enforceUserOpenSession } from '@/lib/overtime-server';
 import { route, requireSession, parseBody, badRequest } from '@/lib/api';
 import { dayOfWeekYmd, phtToday, phtWeekStartOf } from '@/lib/pht';
+import { buildClockInTelemetry } from '@/lib/request-telemetry';
 
 export const runtime = 'nodejs';
 
@@ -121,24 +122,38 @@ export const POST = route(async (req: Request) => {
   }
 
   const now = new Date().toISOString();
+  const dateYmd = phtToday();
+  const telemetry = buildClockInTelemetry(req.headers);
   let noteSaved = false;
   let inserted: { id: number } | null = null;
   let insertErr: { message?: string } | null = null;
 
-  const insertWithNotes = await admin
+  const insertWithTelemetry = await admin
     .from('timesheets')
-    .insert({ user_id: session.id, clocked_in_at: now, date: phtToday(), notes })
+    .insert({ user_id: session.id, clocked_in_at: now, date: dateYmd, notes, ...telemetry })
     .select('id')
     .single();
 
-  inserted = insertWithNotes.data;
-  insertErr = insertWithNotes.error;
+  inserted = insertWithTelemetry.data;
+  insertErr = insertWithTelemetry.error;
   noteSaved = !insertErr;
+
+  if (insertErr) {
+    // Pre-migration fallback if clock_in_* telemetry columns are not yet present.
+    const fallbackWithNotes = await admin
+      .from('timesheets')
+      .insert({ user_id: session.id, clocked_in_at: now, date: dateYmd, notes })
+      .select('id')
+      .single();
+    inserted = fallbackWithNotes.data;
+    insertErr = fallbackWithNotes.error;
+    noteSaved = !insertErr;
+  }
 
   if (insertErr && notes) {
     const fallbackInsert = await admin
       .from('timesheets')
-      .insert({ user_id: session.id, clocked_in_at: now, date: phtToday() })
+      .insert({ user_id: session.id, clocked_in_at: now, date: dateYmd })
       .select('id')
       .single();
     inserted = fallbackInsert.data;

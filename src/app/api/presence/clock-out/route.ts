@@ -3,10 +3,11 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { computeOvertime } from '@/lib/utils';
 import { weeklySecondsForUser, baseWeeklySecondsForUser } from '@/lib/overtime-server';
 import { route, requireSession } from '@/lib/api';
+import { buildClockOutTelemetry } from '@/lib/request-telemetry';
 
 export const runtime = 'nodejs';
 
-export const POST = route(async () => {
+export const POST = route(async (req: Request) => {
   const session = await requireSession();
 
   const admin = createAdminClient();
@@ -44,15 +45,26 @@ export const POST = route(async () => {
   ]);
   const { isOvertime, overtimeSeconds } = computeOvertime(weekSecondsBefore, durationSeconds, baseSeconds);
 
-  const { error: updateError } = await admin
+  const coreUpdate = {
+    clocked_out_at: now,
+    duration_seconds: durationSeconds,
+    is_overtime: isOvertime ? 1 : 0,
+    overtime_seconds: isOvertime ? overtimeSeconds : null,
+  };
+  const telemetry = buildClockOutTelemetry(req.headers);
+
+  let { error: updateError } = await admin
     .from('timesheets')
-    .update({
-      clocked_out_at: now,
-      duration_seconds: durationSeconds,
-      is_overtime: isOvertime ? 1 : 0,
-      overtime_seconds: isOvertime ? overtimeSeconds : null,
-    })
+    .update({ ...coreUpdate, ...telemetry })
     .eq('id', open.id);
+
+  if (updateError) {
+    // Pre-migration fallback if clock_out_* telemetry columns are not yet present.
+    ({ error: updateError } = await admin
+      .from('timesheets')
+      .update(coreUpdate)
+      .eq('id', open.id));
+  }
 
   if (updateError) {
     console.error('[clock-out] update error:', updateError.message);

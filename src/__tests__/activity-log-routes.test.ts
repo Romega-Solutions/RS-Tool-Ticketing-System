@@ -221,7 +221,7 @@ describe('work item label routes store the label name in the activity row', () =
 describe('GET /api/admin/activity — sessions, comments, and filters', () => {
   beforeEach(() => { vi.resetModules(); vi.restoreAllMocks(); });
 
-  it('includes session telemetry without leaking IP and surfaces sanitized task & project comments', async () => {
+  it('includes Admin-only IP and session telemetry and surfaces sanitized task & project comments', async () => {
     mockCommon();
     const chains = mockDb({
       users: { data: [
@@ -285,12 +285,12 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
       type: 'session',
       sessionEvent: 'login',
       description: 'Signed in',
+      ip: '203.0.113.99',
       location: 'Manila, PH',
       deviceType: 'desktop',
       browser: 'Chrome 131',
       os: 'macOS',
     });
-    expect(JSON.stringify(body)).not.toContain('203.0.113.99');
 
     const wic = body.activities.find(a => a.id === 'wic-11');
     expect(wic).toMatchObject({
@@ -358,5 +358,142 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
     expect(filtered.status).toBe(200);
     const body = await filtered.json() as { activities: { id: string }[] };
     expect(body.activities.map(a => a.id)).toEqual(['wic-11']);
+  });
+
+  it('includes clock-in/out IP, geo, device/browser, auto/admin sources, and falls back pre-migration', async () => {
+    mockCommon();
+    mockDb({
+      users: { data: [
+        { id: 1, name: 'Admin', role: 'admin', team: 'Management' },
+        { id: 7, name: 'Ricardo Salvador', role: 'ic', team: 'Sales' },
+      ] },
+      projects: { data: [] },
+      work_item_activity: { data: [] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: [] },
+      weekly_reports: { data: [] },
+      timesheets: { data: [
+        {
+          id: 10,
+          user_id: 7,
+          clocked_in_at: '2026-12-12T14:04:48Z',
+          clocked_out_at: '2026-12-12T15:56:42Z',
+          clock_in_ip: '203.0.113.10',
+          clock_in_country: 'PH',
+          clock_in_region: '00',
+          clock_in_city: 'Makati',
+          clock_in_device_type: 'mobile',
+          clock_in_browser: 'Chrome 131',
+          clock_in_os: 'Android',
+          clock_out_ip: '203.0.113.11',
+          clock_out_country: 'PH',
+          clock_out_region: '00',
+          clock_out_city: 'Quezon City',
+          clock_out_device_type: 'desktop',
+          clock_out_browser: 'Safari 18',
+          clock_out_os: 'macOS',
+          clock_out_source: 'user',
+          clock_out_actor_id: null,
+        },
+        {
+          id: 11,
+          user_id: 7,
+          clocked_in_at: '2026-12-13T01:00:00Z',
+          clocked_out_at: '2026-12-13T05:00:00Z',
+          clock_in_ip: '203.0.113.10',
+          clock_out_source: 'auto',
+        },
+        {
+          id: 12,
+          user_id: 7,
+          clocked_in_at: '2026-12-13T06:00:00Z',
+          clocked_out_at: '2026-12-13T08:00:00Z',
+          clock_in_ip: '203.0.113.10',
+          clock_out_source: 'admin',
+          clock_out_actor_id: 1,
+        },
+      ] },
+      attendance: { data: [] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+    const res = await GET(new Request('http://localhost/api/admin/activity?type=clock'));
+    expect(res.status).toBe(200);
+    const body = await res.json() as { activities: Record<string, unknown>[] };
+
+    expect(body.activities.find(a => a.id === 'ts-in-10')).toMatchObject({
+      type: 'clock',
+      clockEvent: 'in',
+      description: 'Clocked in',
+      ip: '203.0.113.10',
+      location: 'Makati, PH',
+      deviceType: 'mobile',
+      browser: 'Chrome 131',
+      os: 'Android',
+    });
+
+    expect(body.activities.find(a => a.id === 'ts-out-10')).toMatchObject({
+      type: 'clock',
+      clockEvent: 'out',
+      clockSource: 'user',
+      description: 'Clocked out',
+      ip: '203.0.113.11',
+      location: 'Quezon City, PH',
+      deviceType: 'desktop',
+      browser: 'Safari 18',
+      os: 'macOS',
+    });
+
+    const autoOut = body.activities.find(a => a.id === 'ts-out-11');
+    expect(autoOut).toMatchObject({
+      type: 'clock',
+      clockEvent: 'out',
+      clockSource: 'auto',
+      description: 'Auto clocked out',
+    });
+    expect(autoOut?.ip).toBeUndefined();
+
+    const adminOut = body.activities.find(a => a.id === 'ts-out-12');
+    expect(adminOut).toMatchObject({
+      type: 'clock',
+      clockEvent: 'out',
+      clockSource: 'admin',
+      clockActorName: 'Admin',
+      description: 'Clocked out by admin',
+    });
+    expect(adminOut?.ip).toBeUndefined();
+  });
+
+  it('falls back gracefully on clock events when 0027 columns do not exist yet', async () => {
+    mockCommon();
+    let callNum = 0;
+    const baseData = [{ id: 15, user_id: 7, clocked_in_at: '2026-12-12T10:00:00Z', clocked_out_at: '2026-12-12T12:00:00Z' }];
+    const tsChain = () => {
+      const obj: Record<string, unknown> = {};
+      for (const m of ['select', 'eq', 'in', 'or', 'lte', 'order', 'limit']) obj[m] = vi.fn(() => obj);
+      obj.then = (resolve: (v: unknown) => void) => {
+        callNum += 1;
+        resolve(callNum === 1 ? { data: null, error: { message: 'column clock_in_ip does not exist' } } : { data: baseData, error: null });
+      };
+      return obj;
+    };
+    vi.doMock('@/lib/supabase/admin', () => ({
+      createAdminClient: vi.fn(() => ({
+        from: vi.fn((table: string) => {
+          if (table === 'timesheets') return tsChain();
+          if (table === 'users') return chainable({ data: [{ id: 7, name: 'Ricardo Salvador', role: 'ic', team: 'Sales' }] });
+          return chainable({ data: [] });
+        }),
+      })),
+    }));
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+    const res = await GET(new Request('http://localhost/api/admin/activity?type=clock'));
+    expect(res.status).toBe(200);
+    const body = await res.json() as { activities: { id: string }[] };
+    expect(body.activities.map(a => a.id)).toEqual(['ts-out-15', 'ts-in-15']);
   });
 });

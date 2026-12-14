@@ -168,3 +168,15 @@ export function formatManilaDateTime(iso: string): string {
     timeZone: 'Asia/Manila',
   })} PHT`;
 }
+
+// Compact Manila timestamp without seconds for collapsed activity rows,
+// e.g. "Dec 12, 2026, 11:56 PM PHT".
+export function formatManilaShortDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleString('en-US', {
+    month: 'short', day: 'numeric', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', hour12: true,
+    timeZone: 'Asia/Manila',
+  })} PHT`;
+}

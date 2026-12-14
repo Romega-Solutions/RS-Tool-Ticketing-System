@@ -34,12 +34,19 @@ function decodeHeaderComponent(raw: string | null | undefined, maxLen: number): 
   }
 }
 
+function firstHeaderIp(raw: string | null): string | null {
+  if (!raw) return null;
+  const first = raw.split(',')[0]?.trim();
+  if (!first || first.toLowerCase() === 'unknown') return null;
+  return first.slice(0, 64);
+}
+
 function extractClientIp(headers: Headers): string | null {
-  const fwd = headers.get('x-forwarded-for');
-  const first = fwd ? fwd.split(',')[0]?.trim() : null;
-  const candidate = first || headers.get('x-real-ip')?.trim() || headers.get('x-vercel-forwarded-for')?.trim() || null;
-  if (!candidate || candidate.toLowerCase() === 'unknown') return null;
-  return candidate.slice(0, 64);
+  return (
+    firstHeaderIp(headers.get('x-vercel-forwarded-for'))
+    ?? firstHeaderIp(headers.get('x-real-ip'))
+    ?? firstHeaderIp(headers.get('x-forwarded-for'))
+  );
 }
 
 export function extractGeoFromHeaders(headers: Headers): GeoTelemetry {
@@ -99,6 +106,8 @@ function parseBrowserFromSecChUa(raw: string | null): string | null {
     [/opera/i, 'Opera'],
     [/samsung internet/i, 'Samsung Internet'],
     [/brave/i, 'Brave'],
+    [/vivaldi/i, 'Vivaldi'],
+    [/\barc\b/i, 'Arc'],
     [/google chrome/i, 'Chrome'],
     [/firefox/i, 'Firefox'],
     [/safari/i, 'Safari'],
@@ -120,9 +129,13 @@ function parseBrowserFromSecChUa(raw: string | null): string | null {
 function parseBrowserFromUa(ua: string): string | null {
   if (!ua) return null;
   const rules: Array<[RegExp, string]> = [
+    [/FBAV\/(\d+)/i, 'Facebook'],
+    [/Instagram\s+(\d+)/i, 'Instagram'],
+    [/DuckDuckGo\/(\d+)/i, 'DuckDuckGo'],
     [/Edg(?:A|iOS)?\/(\d+)/i, 'Edge'],
     [/(?:OPR|Opera)\/(\d+)/i, 'Opera'],
     [/SamsungBrowser\/(\d+)/i, 'Samsung Internet'],
+    [/Vivaldi\/(\d+)/i, 'Vivaldi'],
     [/(?:Firefox|FxiOS)\/(\d+)/i, 'Firefox'],
     [/(?:Chrome|CriOS)\/(\d+)/i, 'Chrome'],
     [/Version\/(\d+)(?:\.\d+)*\s+.*Safari\//i, 'Safari'],
@@ -131,6 +144,9 @@ function parseBrowserFromUa(ua: string): string | null {
     const m = re.exec(ua);
     if (m?.[1]) return `${label} ${m[1]}`;
   }
+  if (/FBAN|FBAV/i.test(ua)) return 'Facebook';
+  if (/Instagram/i.test(ua)) return 'Instagram';
+  if (/DuckDuckGo/i.test(ua)) return 'DuckDuckGo';
   if (/Safari\//i.test(ua) && !/Chrome|CriOS|Chromium/i.test(ua)) return 'Safari';
   return null;
 }
@@ -199,6 +215,58 @@ export function formatDeviceSummary(client: {
     : null;
   if (browserOs && deviceLabel) return `${browserOs} (${deviceLabel})`;
   return browserOs ?? deviceLabel ?? null;
+}
+
+export type ClockOutSource = 'user' | 'auto' | 'admin';
+
+export interface ClockInTelemetryPayload {
+  clock_in_ip: string | null;
+  clock_in_country: string | null;
+  clock_in_region: string | null;
+  clock_in_city: string | null;
+  clock_in_device_type: DeviceType;
+  clock_in_browser: string | null;
+  clock_in_os: string | null;
+}
+
+export interface ClockOutTelemetryPayload {
+  clock_out_ip: string | null;
+  clock_out_country: string | null;
+  clock_out_region: string | null;
+  clock_out_city: string | null;
+  clock_out_device_type: DeviceType;
+  clock_out_browser: string | null;
+  clock_out_os: string | null;
+  clock_out_source: 'user';
+}
+
+export function buildClockInTelemetry(headers: Headers): ClockInTelemetryPayload {
+  const geo = extractGeoFromHeaders(headers);
+  const client = parseClientTelemetry(headers);
+  return {
+    clock_in_ip: geo.ip,
+    clock_in_country: geo.country,
+    clock_in_region: geo.region,
+    clock_in_city: geo.city,
+    clock_in_device_type: client.deviceType,
+    clock_in_browser: client.browser,
+    clock_in_os: client.os,
+  };
+}
+
+export function buildClockOutTelemetry(headers: Headers): ClockOutTelemetryPayload {
+  const geo = extractGeoFromHeaders(headers);
+  const client = parseClientTelemetry(headers);
+  return {
+    clock_out_ip: geo.ip,
+    clock_out_country: geo.country,
+    clock_out_region: geo.region,
+    clock_out_city: geo.city,
+    clock_out_device_type: client.deviceType,
+    clock_out_browser: client.browser,
+    clock_out_os: client.os,
+    clock_out_source: 'user',
+  };
 }
 
 export async function recordSessionEvent(opts: {
