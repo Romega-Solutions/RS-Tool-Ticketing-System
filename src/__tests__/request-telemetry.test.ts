@@ -7,6 +7,7 @@ import {
   formatDeviceLabel,
   formatDeviceSummary,
   formatGeoLocation,
+  normalizeDeviceType,
   parseClientTelemetry,
 } from '@/lib/request-telemetry';
 
@@ -117,6 +118,43 @@ describe('parseClientTelemetry', () => {
       'user-agent': 'Mozilla/5.0 (Linux; Android 14; Mobile) Instagram 350.0.0.1 Android Chrome/130.0.0.0 Mobile Safari/537.36',
     }));
     expect(igInApp).toEqual({ deviceType: 'mobile', browser: 'Instagram 350', os: 'Android' });
+
+    const xiaomiDesktopSite = parseClientTelemetry(new Headers({
+      'sec-ch-ua': '"XiaoMiBrowser";v="135", "Chromium";v="135"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Android"',
+      'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+    }));
+    expect(xiaomiDesktopSite).toEqual({ deviceType: 'mobile', browser: 'XiaoMiBrowser 135', os: 'Android' });
+
+    const androidDesktopSite = parseClientTelemetry(new Headers({
+      'sec-ch-ua': '"Google Chrome";v="135", "Chromium";v="135"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Android"',
+      'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+    }));
+    expect(androidDesktopSite).toEqual({ deviceType: 'mobile', browser: 'Chrome 135', os: 'Android' });
+
+    const ipadDesktopUa = parseClientTelemetry(
+      new Headers({
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.1 Safari/605.1.15',
+      }),
+      { isTouchMac: true },
+    );
+    expect(ipadDesktopUa).toEqual({ deviceType: 'tablet', browser: 'Safari 18', os: 'iPadOS' });
+
+    const smartTv = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 SamsungBrowser/5.0 Chrome/94.0.4606.31 TV Safari/537.36',
+    }));
+    expect(smartTv.deviceType).toBe('other');
+
+    const consoleUa = parseClientTelemetry(new Headers({
+      'user-agent': 'Mozilla/5.0 (PlayStation; PlayStation 5/9.00) AppleWebKit/605.1.15',
+    }));
+    expect(consoleUa.deviceType).toBe('other');
+
+    const emptyHeaders = parseClientTelemetry(new Headers());
+    expect(emptyHeaders).toEqual({ deviceType: 'other', browser: null, os: null });
   });
 
   it('builds prefixed clock-in and clock-out telemetry payloads', () => {
@@ -162,7 +200,15 @@ describe('telemetry formatters', () => {
     expect(formatDeviceLabel('desktop')).toBe('Desktop');
     expect(formatDeviceLabel('mobile')).toBe('Mobile');
     expect(formatDeviceLabel('tablet')).toBe('Tablet');
-    expect(formatDeviceLabel('unknown')).toBe('Unknown');
+    expect(formatDeviceLabel('other')).toBe('Other');
+    expect(formatDeviceLabel('unknown')).toBe('Other');
+
+    expect(normalizeDeviceType('desktop')).toBe('desktop');
+    expect(normalizeDeviceType('mobile')).toBe('mobile');
+    expect(normalizeDeviceType('tablet')).toBe('tablet');
+    expect(normalizeDeviceType('other')).toBe('other');
+    expect(normalizeDeviceType('unknown')).toBe('other');
+    expect(normalizeDeviceType(null)).toBe('other');
 
     expect(formatBrowserOs({ browser: 'Chrome 131', os: 'macOS' })).toBe('Chrome 131 · macOS');
     expect(formatDeviceSummary({ deviceType: 'desktop', browser: 'Chrome 131', os: 'macOS' })).toBe('Chrome 131 · macOS (Desktop)');

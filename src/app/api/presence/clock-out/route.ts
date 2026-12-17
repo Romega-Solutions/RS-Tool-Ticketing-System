@@ -45,13 +45,23 @@ export const POST = route(async (req: Request) => {
   ]);
   const { isOvertime, overtimeSeconds } = computeOvertime(weekSecondsBefore, durationSeconds, baseSeconds);
 
+  let isTouchMac = false;
+  try {
+    const raw = await req.json();
+    if (raw && typeof raw === 'object' && typeof (raw as { isTouchMac?: unknown }).isTouchMac === 'boolean') {
+      isTouchMac = (raw as { isTouchMac: boolean }).isTouchMac;
+    }
+  } catch {
+    // Empty or non-JSON body is allowed for backward compatibility.
+  }
+
   const coreUpdate = {
     clocked_out_at: now,
     duration_seconds: durationSeconds,
     is_overtime: isOvertime ? 1 : 0,
     overtime_seconds: isOvertime ? overtimeSeconds : null,
   };
-  const telemetry = buildClockOutTelemetry(req.headers);
+  const telemetry = buildClockOutTelemetry(req.headers, { isTouchMac });
 
   let { error: updateError } = await admin
     .from('timesheets')

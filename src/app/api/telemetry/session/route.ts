@@ -8,6 +8,7 @@ export const runtime = 'nodejs';
 
 const SessionTelemetrySchema = z.object({
   eventType: z.literal('login'),
+  isTouchMac: z.boolean().optional(),
 });
 
 export const POST = route(async (req: Request) => {
@@ -22,12 +23,13 @@ export const POST = route(async (req: Request) => {
     windowSeconds: 60,
   });
 
-  const { eventType } = await parseBody(req, SessionTelemetrySchema);
+  const { eventType, isTouchMac } = await parseBody(req, SessionTelemetrySchema);
   await recordSessionEvent({
     userId: session.id,
     eventType,
     headers: req.headers,
     dedupeWindowMs: 60_000,
+    isTouchMac,
   });
 
   return NextResponse.json({ ok: true, recorded: true });

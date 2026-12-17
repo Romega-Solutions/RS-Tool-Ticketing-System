@@ -20,6 +20,7 @@ const DAY_COLS = [
 const clockInSchema = z.object({
   confirmed: z.boolean().optional(),
   notes: z.string().optional(),
+  isTouchMac: z.boolean().optional(),
 });
 
 async function autoMarkPresent(userId: number) {
@@ -123,7 +124,7 @@ export const POST = route(async (req: Request) => {
 
   const now = new Date().toISOString();
   const dateYmd = phtToday();
-  const telemetry = buildClockInTelemetry(req.headers);
+  const telemetry = buildClockInTelemetry(req.headers, { isTouchMac: body.isTouchMac });
   let noteSaved = false;
   let inserted: { id: number } | null = null;
   let insertErr: { message?: string } | null = null;

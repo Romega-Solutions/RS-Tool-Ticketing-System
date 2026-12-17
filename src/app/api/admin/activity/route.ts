@@ -3,9 +3,11 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { route, requireAdmin, badRequest } from '@/lib/api';
 import { normalizeRole, type AppRole } from '@/lib/rbac';
 import {
+  ACTIVITY_ROLES_ORDER,
   auditUserFilter,
   parseActivityFilters,
   toCommentExcerpt,
+  userColumnsOrFilter,
   type ActivityChange,
   type ActivityType,
 } from '@/lib/activity';
@@ -16,7 +18,8 @@ import {
   type ActivityWorkItem,
   type WorkItemActivityRow,
 } from '@/lib/activity-describe';
-import { formatGeoLocation, type DeviceType } from '@/lib/request-telemetry';
+import { addDaysYmd, phtToday } from '@/lib/pht';
+import { formatGeoLocation, normalizeDeviceType, type DeviceType } from '@/lib/request-telemetry';
 
 export const runtime = 'nodejs';
 
@@ -60,10 +63,22 @@ interface ProjectOption {
   id: number;
   name: string;
   identifier: string;
+  archived: boolean;
 }
 
-const PER_SOURCE = 60;
-const TOTAL = 150;
+const PER_SOURCE = 300;
+const NARROW_PER_SOURCE = 500;
+const MAX_TOTAL = 1000;
+
+function isDeviceActivityType(t: ActivityType): boolean {
+  return t === 'session' || t === 'clock';
+}
+
+function formatHoursFromSeconds(seconds: number | null | undefined): string | null {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const hours = seconds / 3600;
+  return Number.isInteger(hours) ? `+${hours}h` : `+${hours.toFixed(1)}h`;
+}
 
 type Nested = Record<string, unknown>;
 
@@ -99,9 +114,9 @@ async function namesById(
   return new Map(((data ?? []) as { id: number; name: string }[]).map((r) => [Number(r.id), String(r.name)]));
 }
 
-function normalizeDeviceType(raw: string | null | undefined): DeviceType {
-  if (raw === 'desktop' || raw === 'mobile' || raw === 'tablet') return raw;
-  return 'unknown';
+function normalizeOptionalDeviceType(raw: string | null | undefined): DeviceType | undefined {
+  if (!raw) return undefined;
+  return normalizeDeviceType(raw);
 }
 
 export const GET = route(async (req: Request) => {
@@ -111,23 +126,25 @@ export const GET = route(async (req: Request) => {
   if (!parsed.ok) throw badRequest(parsed.error);
   const filters = parsed.filters;
 
+  const hasProjectFilter = filters.projectIds.length > 0;
+  const hasDeviceFilter = filters.devices.length > 0;
   const hasNarrowFilter =
     filters.userId != null ||
-    filters.projectId != null ||
-    filters.type != null ||
+    hasProjectFilter ||
+    hasDeviceFilter ||
+    filters.types.length > 0 ||
     filters.from != null ||
     filters.to != null ||
-    filters.role != null ||
-    filters.team != null;
+    filters.roles.length > 0 ||
+    filters.teams.length > 0;
 
-  const perSource = hasNarrowFilter ? 200 : PER_SOURCE;
-  const total = hasNarrowFilter ? 300 : TOTAL;
+  const perSource = hasNarrowFilter ? NARROW_PER_SOURCE : PER_SOURCE;
 
   const sb = createAdminClient();
 
   const [{ data: usersData }, { data: projectsData }] = await Promise.all([
     sb.from('users').select('id, name, role, team'),
-    sb.from('projects').select('id, name, identifier').order('name'),
+    sb.from('projects').select('id, name, identifier, archived').order('name'),
   ]);
 
   const userMap = new Map<number, { name: string; role: AppRole; team: string | null }>();
@@ -135,25 +152,50 @@ export const GET = route(async (req: Request) => {
     userMap.set(u.id, { name: u.name, role: normalizeRole(u.role), team: u.team ?? null });
   }
 
-  const roles = [...new Set([...userMap.values()].map((u) => u.role))];
-  const teams = [...new Set([...userMap.values()].map((u) => u.team).filter((t): t is string => !!t))].sort();
-  const projects: ProjectOption[] = ((projectsData ?? []) as { id: number; name: string; identifier: string }[]).map((p) => ({
-    id: Number(p.id),
-    name: String(p.name),
-    identifier: String(p.identifier),
-  }));
+  const roleSet = new Set([...userMap.values()].map((u) => u.role));
+  const roles = ACTIVITY_ROLES_ORDER.filter((r) => roleSet.has(r));
+  const teams = [...new Set([...userMap.values()].map((u) => u.team).filter((t): t is string => !!t))]
+    .sort((a, b) => a.localeCompare(b));
+  const projects: ProjectOption[] = ((projectsData ?? []) as {
+    id: number;
+    name: string;
+    identifier: string;
+    archived?: number | boolean | null;
+  }[])
+    .map((p) => ({
+      id: Number(p.id),
+      name: String(p.name),
+      identifier: String(p.identifier),
+      archived: Boolean(p.archived),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   const matchingActorIds: number[] | null =
-    filters.userId == null && (filters.role != null || filters.team != null)
+    filters.userId == null && (filters.roles.length > 0 || filters.teams.length > 0)
       ? [...userMap.entries()]
-          .filter(([, u]) => (!filters.role || u.role === filters.role) && (!filters.team || u.team === filters.team))
+          .filter(
+            ([, u]) =>
+              (filters.roles.length === 0 || filters.roles.includes(u.role)) &&
+              (filters.teams.length === 0 || (u.team != null && filters.teams.includes(u.team))),
+          )
           .map(([id]) => id)
       : null;
 
   if (matchingActorIds && matchingActorIds.length === 0) {
-    return NextResponse.json({ activities: [], roles, teams, projects });
+    return NextResponse.json({
+      activities: [],
+      totalCount: 0,
+      page: 1,
+      pageSize: filters.pageSize,
+      totalPages: 1,
+      roles,
+      teams,
+      projects,
+    });
   }
 
+  const effectiveFromIso =
+    filters.fromIso ?? new Date(`${addDaysYmd(phtToday(), -365)}T00:00:00+08:00`).toISOString();
   const fromMs = filters.fromIso ? Date.parse(filters.fromIso) : null;
   const toMs = filters.toIso ? Date.parse(filters.toIso) : null;
 
@@ -169,15 +211,19 @@ export const GET = route(async (req: Request) => {
     if (actorId == null || !at) return;
     const u = userMap.get(actorId);
     if (!u) return; // actor no longer exists — skip
-    if (filters.type && type !== filters.type) return;
-    if (filters.projectId != null && extra?.projectId !== filters.projectId) return;
+    if (filters.types.length > 0 && !filters.types.includes(type)) return;
+    if (hasProjectFilter && (extra?.projectId == null || !filters.projectIds.includes(extra.projectId))) return;
+    if (hasDeviceFilter) {
+      if (!isDeviceActivityType(type) || !extra?.deviceType) return;
+      if (!filters.devices.includes(normalizeDeviceType(extra.deviceType))) return;
+    }
 
     if (filters.userId != null) {
       const matchesUser = actorId === filters.userId || extra?.targetUserId === filters.userId;
       if (!matchesUser) return;
     } else {
-      if (filters.role && u.role !== filters.role) return;
-      if (filters.team && u.team !== filters.team) return;
+      if (filters.roles.length > 0 && !filters.roles.includes(u.role)) return;
+      if (filters.teams.length > 0 && (!u.team || !filters.teams.includes(u.team))) return;
     }
 
     const tsMs = Date.parse(at);
@@ -198,11 +244,13 @@ export const GET = route(async (req: Request) => {
     });
   };
   const nameOf = (id: number) => userMap.get(id)?.name ?? null;
-  const includeType = (t: ActivityType) => !filters.type || filters.type === t;
+  const includeType = (t: ActivityType) =>
+    (filters.types.length === 0 || filters.types.includes(t)) &&
+    (!hasDeviceFilter || isDeviceActivityType(t));
 
   // 1. Work item activity (excluding 'commented', which is served directly from work_item_comments).
   if (includeType('ticket')) {
-    const wiEmbed = filters.projectId != null
+    const wiEmbed = hasProjectFilter
       ? 'work_items!inner(id, project_id, sequence_id, name, projects(id, name, identifier))'
       : 'work_items(id, project_id, sequence_id, name, projects(id, name, identifier))';
     let wiaQ = sb
@@ -213,8 +261,9 @@ export const GET = route(async (req: Request) => {
       .limit(perSource);
     if (filters.userId != null) wiaQ = wiaQ.eq('actor_id', filters.userId);
     else if (matchingActorIds) wiaQ = wiaQ.in('actor_id', matchingActorIds);
-    if (filters.projectId != null) wiaQ = wiaQ.eq('work_items.project_id', filters.projectId);
-    if (filters.fromIso) wiaQ = wiaQ.gte('created_at', filters.fromIso);
+    if (filters.projectIds.length === 1) wiaQ = wiaQ.eq('work_items.project_id', filters.projectIds[0]);
+    else if (filters.projectIds.length > 1) wiaQ = wiaQ.in('work_items.project_id', filters.projectIds);
+    wiaQ = wiaQ.gte('created_at', effectiveFromIso);
     if (filters.toIso) wiaQ = wiaQ.lte('created_at', filters.toIso);
 
     const { data: wia } = await wiaQ;
@@ -246,7 +295,7 @@ export const GET = route(async (req: Request) => {
 
   // 2. Task & project comments (excluding soft-deleted work_item_comments).
   if (includeType('comment')) {
-    const wiCommentEmbed = filters.projectId != null
+    const wiCommentEmbed = hasProjectFilter
       ? 'work_items!inner(id, project_id, sequence_id, name, projects(id, name, identifier))'
       : 'work_items(id, project_id, sequence_id, name, projects(id, name, identifier))';
     let wicQ = sb
@@ -257,8 +306,9 @@ export const GET = route(async (req: Request) => {
       .limit(perSource);
     if (filters.userId != null) wicQ = wicQ.eq('author_id', filters.userId);
     else if (matchingActorIds) wicQ = wicQ.in('author_id', matchingActorIds);
-    if (filters.projectId != null) wicQ = wicQ.eq('work_items.project_id', filters.projectId);
-    if (filters.fromIso) wicQ = wicQ.gte('created_at', filters.fromIso);
+    if (filters.projectIds.length === 1) wicQ = wicQ.eq('work_items.project_id', filters.projectIds[0]);
+    else if (filters.projectIds.length > 1) wicQ = wicQ.in('work_items.project_id', filters.projectIds);
+    wicQ = wicQ.gte('created_at', effectiveFromIso);
     if (filters.toIso) wicQ = wicQ.lte('created_at', filters.toIso);
 
     let pcQ = sb
@@ -268,8 +318,9 @@ export const GET = route(async (req: Request) => {
       .limit(perSource);
     if (filters.userId != null) pcQ = pcQ.eq('author_id', filters.userId);
     else if (matchingActorIds) pcQ = pcQ.in('author_id', matchingActorIds);
-    if (filters.projectId != null) pcQ = pcQ.eq('project_id', filters.projectId);
-    if (filters.fromIso) pcQ = pcQ.gte('created_at', filters.fromIso);
+    if (filters.projectIds.length === 1) pcQ = pcQ.eq('project_id', filters.projectIds[0]);
+    else if (filters.projectIds.length > 1) pcQ = pcQ.in('project_id', filters.projectIds);
+    pcQ = pcQ.gte('created_at', effectiveFromIso);
     if (filters.toIso) pcQ = pcQ.lte('created_at', filters.toIso);
 
     const [{ data: wic }, { data: pc }] = await Promise.all([wicQ, pcQ]);
@@ -316,7 +367,7 @@ export const GET = route(async (req: Request) => {
   }
 
   // Remaining sources are non-project-scoped; skip them when a project filter is active.
-  if (filters.projectId == null) {
+  if (!hasProjectFilter) {
     // 3. Login / logout session telemetry (Admin-only endpoint).
     if (includeType('session')) {
       let sessQ = sb
@@ -326,7 +377,7 @@ export const GET = route(async (req: Request) => {
         .limit(perSource);
       if (filters.userId != null) sessQ = sessQ.eq('user_id', filters.userId);
       else if (matchingActorIds) sessQ = sessQ.in('user_id', matchingActorIds);
-      if (filters.fromIso) sessQ = sessQ.gte('created_at', filters.fromIso);
+      sessQ = sessQ.gte('created_at', effectiveFromIso);
       if (filters.toIso) sessQ = sessQ.lte('created_at', filters.toIso);
 
       const { data: sess, error: sessErr } = await sessQ;
@@ -349,14 +400,21 @@ export const GET = route(async (req: Request) => {
         for (const s of (sess ?? []) as SessRow[]) {
           const isLogin = s.event_type === 'login';
           const sessionEvent: 'login' | 'logout' = isLogin ? 'login' : 'logout';
-          add(s.user_id, `sess-${s.id}`, 'session', isLogin ? 'Signed in' : 'Signed out', s.created_at, {
-            sessionEvent,
-            ip: s.ip ?? null,
-            location: formatGeoLocation({ city: s.city, region: s.region, country: s.country }),
-            deviceType: normalizeDeviceType(s.device_type),
-            browser: s.browser ?? null,
-            os: s.os ?? null,
-          });
+          add(
+            s.user_id,
+            `sess-${s.id}`,
+            'session',
+            isLogin ? 'Signed in to Portal' : 'Signed out of Portal',
+            s.created_at,
+            {
+              sessionEvent,
+              ip: s.ip ?? null,
+              location: formatGeoLocation({ city: s.city, region: s.region, country: s.country }),
+              deviceType: normalizeDeviceType(s.device_type),
+              browser: s.browser ?? null,
+              os: s.os ?? null,
+            },
+          );
         }
       }
     }
@@ -371,7 +429,7 @@ export const GET = route(async (req: Request) => {
         .limit(perSource);
       if (filters.userId != null) wrQ = wrQ.eq('user_id', filters.userId);
       else if (matchingActorIds) wrQ = wrQ.in('user_id', matchingActorIds);
-      if (filters.fromIso) wrQ = wrQ.gte('submitted_at', filters.fromIso);
+      wrQ = wrQ.gte('submitted_at', effectiveFromIso);
       if (filters.toIso) wrQ = wrQ.lte('submitted_at', filters.toIso);
       const { data: wr } = await wrQ;
       for (const r of (wr ?? []) as { id: number; user_id: number; submitted_at: string | null }[]) {
@@ -389,7 +447,7 @@ export const GET = route(async (req: Request) => {
           .limit(perSource);
         if (filters.userId != null) q = q.eq('user_id', filters.userId);
         else if (matchingActorIds) q = q.in('user_id', matchingActorIds);
-        if (filters.fromIso) q = q.or(`clocked_in_at.gte.${filters.fromIso},clocked_out_at.gte.${filters.fromIso}`);
+        q = q.or(`clocked_in_at.gte.${effectiveFromIso},clocked_out_at.gte.${effectiveFromIso}`);
         if (filters.toIso) q = q.lte('clocked_in_at', filters.toIso);
         return q;
       };
@@ -430,7 +488,7 @@ export const GET = route(async (req: Request) => {
           clockEvent: 'in',
           ip: t.clock_in_ip ?? null,
           location: formatGeoLocation({ city: t.clock_in_city, region: t.clock_in_region, country: t.clock_in_country }),
-          deviceType: t.clock_in_device_type ? normalizeDeviceType(t.clock_in_device_type) : undefined,
+          deviceType: normalizeOptionalDeviceType(t.clock_in_device_type),
           browser: t.clock_in_browser ?? null,
           os: t.clock_in_os ?? null,
         });
@@ -456,7 +514,7 @@ export const GET = route(async (req: Request) => {
               clockSource: src,
               ip: t.clock_out_ip ?? null,
               location: formatGeoLocation({ city: t.clock_out_city, region: t.clock_out_region, country: t.clock_out_country }),
-              deviceType: t.clock_out_device_type ? normalizeDeviceType(t.clock_out_device_type) : undefined,
+              deviceType: normalizeOptionalDeviceType(t.clock_out_device_type),
               browser: t.clock_out_browser ?? null,
               os: t.clock_out_os ?? null,
             });
@@ -465,7 +523,7 @@ export const GET = route(async (req: Request) => {
       }
     }
 
-    // 6. Admin attendance edits
+    // 6. Attendance edits, time correction requests, and overtime requests
     if (includeType('attendance')) {
       let attQ = sb
         .from('attendance')
@@ -475,11 +533,197 @@ export const GET = route(async (req: Request) => {
         .limit(perSource);
       if (filters.userId != null) attQ = attQ.eq('edited_by', filters.userId);
       else if (matchingActorIds) attQ = attQ.in('edited_by', matchingActorIds);
-      if (filters.fromIso) attQ = attQ.gte('edited_at', filters.fromIso);
+      attQ = attQ.gte('edited_at', effectiveFromIso);
       if (filters.toIso) attQ = attQ.lte('edited_at', filters.toIso);
-      const { data: att } = await attQ;
+
+      let terQ = sb
+        .from('timesheet_edit_requests')
+        .select('id, user_id, date, reason, status, requested_at, decided_by, decided_at, decision_comment, supervisor_id, supervisor_decision, supervisor_note, supervisor_decided_at')
+        .order('requested_at', { ascending: false })
+        .limit(perSource);
+      if (filters.userId != null) {
+        terQ = terQ.or(userColumnsOrFilter(['user_id', 'supervisor_id', 'decided_by'], filters.userId));
+      }
+
+      let otQ = sb
+        .from('overtime_requests')
+        .select('id, user_id, week_start, status, reason, requested_at, decided_by, decided_at, granted_seconds')
+        .order('requested_at', { ascending: false })
+        .limit(perSource);
+      if (filters.userId != null) {
+        otQ = otQ.or(userColumnsOrFilter(['user_id', 'decided_by'], filters.userId));
+      }
+
+      const [
+        { data: att },
+        { data: terRows, error: terErr },
+        { data: otRows, error: otErr },
+      ] = await Promise.all([attQ, terQ, otQ]);
+
       for (const a of (att ?? []) as { id: number; edited_by: number | null; edited_at: string | null; week_start: string }[]) {
         add(a.edited_by, `att-${a.id}`, 'attendance', `Edited attendance (week of ${a.week_start})`, a.edited_at);
+      }
+
+      if (terErr) {
+        console.error('[activity] timesheet_edit_requests query skipped:', terErr.message);
+      } else {
+        type TerRow = {
+          id: number;
+          user_id: number;
+          date: string;
+          reason: string | null;
+          status: string;
+          requested_at: string | null;
+          decided_by: number | null;
+          decided_at: string | null;
+          decision_comment: string | null;
+          supervisor_id: number | null;
+          supervisor_decision: string | null;
+          supervisor_note: string | null;
+          supervisor_decided_at: string | null;
+        };
+        for (const r of (terRows ?? []) as TerRow[]) {
+          const targetName = nameOf(r.user_id) ?? `User #${r.user_id}`;
+          const reqChanges: ActivityChange[] = [
+            { field: 'date', label: 'Date', from: null, to: null, value: r.date },
+            { field: 'status', label: 'Status', from: null, to: null, value: r.status },
+          ];
+          const reasonExcerpt = toCommentExcerpt(r.reason, 160);
+          if (reasonExcerpt) {
+            reqChanges.push({ field: 'reason', label: 'Reason', from: null, to: null, value: reasonExcerpt });
+          }
+
+          add(r.user_id, `ter-req-${r.id}`, 'attendance', `Submitted a time correction request (${r.date})`, r.requested_at, {
+            changes: reqChanges,
+          });
+
+          if (r.supervisor_decided_at && r.supervisor_id && (r.supervisor_decision === 'approved' || r.supervisor_decision === 'denied')) {
+            const approved = r.supervisor_decision === 'approved';
+            const supChanges: ActivityChange[] = [
+              { field: 'date', label: 'Date', from: null, to: null, value: r.date },
+              { field: 'decision', label: 'Decision', from: null, to: null, value: approved ? 'Approved (Supervisor)' : 'Declined (Supervisor)' },
+            ];
+            const noteExcerpt = toCommentExcerpt(r.supervisor_note, 160);
+            if (noteExcerpt) {
+              supChanges.push({ field: 'note', label: 'Note', from: null, to: null, value: noteExcerpt });
+            }
+            add(
+              r.supervisor_id,
+              `ter-sup-${r.id}`,
+              'attendance',
+              approved
+                ? `Approved time correction request (supervisor) for ${targetName} (${r.date})`
+                : `Declined time correction request for ${targetName} (${r.date})`,
+              r.supervisor_decided_at,
+              {
+                targetUserId: r.user_id,
+                targetUserName: targetName,
+                changes: supChanges,
+              },
+            );
+          }
+
+          if (r.decided_at) {
+            const isDuplicateSupervisorDenial =
+              r.supervisor_decision === 'denied' && r.decided_by != null && r.decided_by === r.supervisor_id;
+            if ((r.status === 'approved' || r.status === 'denied') && r.decided_by && !isDuplicateSupervisorDenial) {
+              const approved = r.status === 'approved';
+              const decChanges: ActivityChange[] = [
+                { field: 'date', label: 'Date', from: null, to: null, value: r.date },
+                { field: 'decision', label: 'Decision', from: null, to: null, value: approved ? 'Approved' : 'Declined' },
+              ];
+              const noteExcerpt = toCommentExcerpt(r.decision_comment, 160);
+              if (noteExcerpt) {
+                decChanges.push({ field: 'note', label: 'Note', from: null, to: null, value: noteExcerpt });
+              }
+              add(
+                r.decided_by,
+                `ter-dec-${r.id}`,
+                'attendance',
+                approved
+                  ? `Approved time correction request for ${targetName} (${r.date})`
+                  : `Declined time correction request for ${targetName} (${r.date})`,
+                r.decided_at,
+                {
+                  targetUserId: r.user_id,
+                  targetUserName: targetName,
+                  changes: decChanges,
+                },
+              );
+            } else if (r.status === 'cancelled') {
+              const actorId = r.decided_by ?? r.user_id;
+              add(actorId, `ter-dec-${r.id}`, 'attendance', `Cancelled time correction request (${r.date})`, r.decided_at, {
+                ...(actorId !== r.user_id ? { targetUserId: r.user_id, targetUserName: targetName } : {}),
+                changes: [
+                  { field: 'date', label: 'Date', from: null, to: null, value: r.date },
+                  { field: 'status', label: 'Status', from: null, to: null, value: 'Cancelled' },
+                ],
+              });
+            }
+          }
+        }
+      }
+
+      if (otErr) {
+        console.error('[activity] overtime_requests query skipped:', otErr.message);
+      } else {
+        type OtRow = {
+          id: number;
+          user_id: number;
+          week_start: string;
+          status: string;
+          reason: string | null;
+          requested_at: string | null;
+          decided_by: number | null;
+          decided_at: string | null;
+          granted_seconds: number | null;
+        };
+        for (const r of (otRows ?? []) as OtRow[]) {
+          const targetName = nameOf(r.user_id) ?? `User #${r.user_id}`;
+          const reqChanges: ActivityChange[] = [
+            { field: 'weekStart', label: 'Week', from: null, to: null, value: `Week of ${r.week_start}` },
+            { field: 'status', label: 'Status', from: null, to: null, value: r.status },
+          ];
+          const reasonExcerpt = toCommentExcerpt(r.reason, 160);
+          if (reasonExcerpt) {
+            reqChanges.push({ field: 'reason', label: 'Reason', from: null, to: null, value: reasonExcerpt });
+          }
+
+          add(
+            r.user_id,
+            `ot-req-${r.id}`,
+            'attendance',
+            `Submitted an overtime request (week of ${r.week_start})`,
+            r.requested_at,
+            { changes: reqChanges },
+          );
+
+          if (r.decided_at && r.decided_by && (r.status === 'approved' || r.status === 'denied')) {
+            const approved = r.status === 'approved';
+            const decChanges: ActivityChange[] = [
+              { field: 'weekStart', label: 'Week', from: null, to: null, value: `Week of ${r.week_start}` },
+              { field: 'decision', label: 'Decision', from: null, to: null, value: approved ? 'Approved' : 'Declined' },
+            ];
+            const grantedLabel = approved ? formatHoursFromSeconds(r.granted_seconds) : null;
+            if (grantedLabel) {
+              decChanges.push({ field: 'grantedHours', label: 'Granted', from: null, to: null, value: grantedLabel });
+            }
+            add(
+              r.decided_by,
+              `ot-dec-${r.id}`,
+              'attendance',
+              approved
+                ? `Approved overtime request for ${targetName} (week of ${r.week_start})`
+                : `Declined overtime request for ${targetName} (week of ${r.week_start})`,
+              r.decided_at,
+              {
+                targetUserId: r.user_id,
+                targetUserName: targetName,
+                changes: decChanges,
+              },
+            );
+          }
+        }
       }
     }
 
@@ -492,7 +736,7 @@ export const GET = route(async (req: Request) => {
         .limit(perSource);
       if (filters.userId != null) ppQ = ppQ.eq('from_user_id', filters.userId);
       else if (matchingActorIds) ppQ = ppQ.in('from_user_id', matchingActorIds);
-      if (filters.fromIso) ppQ = ppQ.gte('created_at', filters.fromIso);
+      ppQ = ppQ.gte('created_at', effectiveFromIso);
       if (filters.toIso) ppQ = ppQ.lte('created_at', filters.toIso);
       const { data: pp } = await ppQ;
       for (const p of (pp ?? []) as { id: string; from_user_id: number; created_at: string | null }[]) {
@@ -509,7 +753,7 @@ export const GET = route(async (req: Request) => {
         .limit(perSource);
       if (filters.userId != null) auQ = auQ.or(auditUserFilter(filters.userId));
       else if (matchingActorIds) auQ = auQ.in('actor_id', matchingActorIds);
-      if (filters.fromIso) auQ = auQ.gte('created_at', filters.fromIso);
+      auQ = auQ.gte('created_at', effectiveFromIso);
       if (filters.toIso) auQ = auQ.lte('created_at', filters.toIso);
       const { data: au } = await auQ;
       for (const a of (au ?? []) as { id: number; actor_id: number; action: string; target_user_id: number | null; details: Record<string, unknown> | null; created_at: string | null }[]) {
@@ -524,8 +768,18 @@ export const GET = route(async (req: Request) => {
 
   activities.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
 
+  const capped = activities.slice(0, MAX_TOTAL);
+  const totalCount = capped.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / filters.pageSize));
+  const safePage = Math.min(filters.page, totalPages);
+  const start = (safePage - 1) * filters.pageSize;
+
   return NextResponse.json({
-    activities: activities.slice(0, total),
+    activities: capped.slice(start, start + filters.pageSize),
+    totalCount,
+    page: safePage,
+    pageSize: filters.pageSize,
+    totalPages,
     roles,
     teams,
     projects,

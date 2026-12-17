@@ -243,4 +243,99 @@ describe('clock telemetry capture and fallbacks', () => {
     expect(updates[0]).toMatchObject({ clock_out_source: 'auto' });
     expect(updates[0]).not.toHaveProperty('clock_out_ip');
   });
+
+  it('treats isTouchMac as iPadOS tablet on clock-in and clock-out', async () => {
+    const inserted: Record<string, unknown>[] = [];
+    const updated: Record<string, unknown>[] = [];
+
+    const attendanceChain = {
+      select: vi.fn(() => attendanceChain),
+      eq: vi.fn(() => attendanceChain),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: 1, monday_status: 'present', tuesday_status: 'present', wednesday_status: 'present', thursday_status: 'present', friday_status: 'present' },
+        error: null,
+      }),
+    };
+
+    const timesheetsInMock = () => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      is: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+      insert: vi.fn((payload: Record<string, unknown>) => {
+        inserted.push(payload);
+        return {
+          select: vi.fn(() => ({
+            single: vi.fn().mockResolvedValue({ data: { id: 77 }, error: null }),
+          })),
+        };
+      }),
+    });
+
+    const timesheetsOutMock = () => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      is: vi.fn().mockReturnThis(),
+      order: vi.fn().mockResolvedValue({
+        data: [{ id: 77, clocked_in_at: new Date(Date.now() - 1800_000).toISOString() }],
+        error: null,
+      }),
+      update: vi.fn((payload: Record<string, unknown>) => {
+        updated.push(payload);
+        return { eq: vi.fn().mockResolvedValue({ error: null }) };
+      }),
+    });
+
+    vi.doMock('@/lib/session', () => ({ getSession: vi.fn().mockResolvedValue(IC_USER) }));
+    vi.doMock('@/lib/overtime-server', () => ({
+      enforceUserOpenSession: vi.fn().mockResolvedValue(null),
+      weeklySecondsForUser: vi.fn().mockResolvedValue(0),
+      weeklyAllowanceForUser: vi.fn().mockResolvedValue(15 * 3600),
+      baseWeeklySecondsForUser: vi.fn().mockResolvedValue(15 * 3600),
+    }));
+
+    let mode: 'in' | 'out' = 'in';
+    vi.doMock('@/lib/supabase/admin', () => ({
+      createAdminClient: vi.fn(() => ({
+        from: vi.fn((table: string) => {
+          if (table !== 'timesheets') return attendanceChain;
+          return mode === 'in' ? timesheetsInMock() : timesheetsOutMock();
+        }),
+      })),
+    }));
+
+    const ipadHeaders = {
+      'content-type': 'application/json',
+      'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.1 Safari/605.1.15',
+    };
+
+    const { POST: clockIn } = await import('@/app/api/presence/clock-in/route');
+    const inRes = await clockIn(new Request('http://localhost/api/presence/clock-in', {
+      method: 'POST',
+      headers: ipadHeaders,
+      body: JSON.stringify({ confirmed: true, isTouchMac: true }),
+    }));
+    expect(inRes.status).toBe(200);
+    expect(inserted[0]).toMatchObject({
+      clock_in_device_type: 'tablet',
+      clock_in_os: 'iPadOS',
+      clock_in_browser: 'Safari 18',
+    });
+
+    mode = 'out';
+    const { POST: clockOut } = await import('@/app/api/presence/clock-out/route');
+    const outRes = await clockOut(new Request('http://localhost/api/presence/clock-out', {
+      method: 'POST',
+      headers: ipadHeaders,
+      body: JSON.stringify({ isTouchMac: true }),
+    }));
+    expect(outRes.status).toBe(200);
+    expect(updated[0]).toMatchObject({
+      clock_out_device_type: 'tablet',
+      clock_out_os: 'iPadOS',
+      clock_out_browser: 'Safari 18',
+      clock_out_source: 'user',
+    });
+  });
 });
