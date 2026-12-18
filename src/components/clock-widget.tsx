@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import { AlertTriangle, Loader2, Lock, LogIn, LogOut, Send } from 'lucide-react';
 import { formatDuration, weeklyBudget, WEEKLY_CAP_SECONDS } from '@/lib/utils';
 import { isClockInCapLocked, type WeeklyCapRequestStatus } from '@/lib/overtime-policy';
+import { detectTouchMac } from '@/lib/client-device';
 import { ClockOutReminderBanner } from '@/components/clock-out-reminder-banner';
 import { OvertimeGuardrailDialog } from '@/components/overtime-guardrail-dialog';
 
@@ -393,7 +394,7 @@ export function ClockWidget({
       const res = await fetch('/api/presence/clock-in', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmed: true, notes: noteDraft }),
+        body: JSON.stringify({ confirmed: true, notes: noteDraft, isTouchMac: detectTouchMac() }),
       });
       const data = (await res.json()) as { clockedInAt?: string; error?: string; notes?: string | null; noteSaved?: boolean; weekSecondsBefore?: number };
       if (!res.ok) {
@@ -425,7 +426,11 @@ export function ClockWidget({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch('/api/presence/clock-out', { method: 'POST' });
+      const res = await fetch('/api/presence/clock-out', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isTouchMac: detectTouchMac() }),
+      });
       const data = (await res.json().catch(() => ({}))) as { error?: string; alreadyClockedOut?: boolean };
       if (!res.ok) {
         setError(data.error ?? 'Failed to clock out');

@@ -3,6 +3,7 @@ import {
   parseActivityUserId,
   parseActivityFilters,
   auditUserFilter,
+  userColumnsOrFilter,
   formatRelativeTime,
   formatManilaDateTime,
   toCommentExcerpt,
@@ -69,6 +70,8 @@ describe('formatManilaDateTime', () => {
 });
 
 describe('parseActivityFilters', () => {
+  const fixedNow = new Date('2026-12-18T00:00:00Z'); // Dec 18, 2026 PHT
+
   it('parses valid filter parameters including PHT date bounds', () => {
     const res = parseActivityFilters(new URLSearchParams({
       userId: '5',
@@ -78,30 +81,97 @@ describe('parseActivityFilters', () => {
       type: 'comment',
       role: 'lead',
       team: 'Technical',
-    }));
+    }), fixedNow);
     expect(res).toEqual({
       ok: true,
       filters: {
         userId: 5,
+        projectIds: [12],
         projectId: 12,
         from: '2026-12-01',
         to: '2026-12-09',
         fromIso: '2026-11-30T16:00:00.000Z',
         toIso: '2026-12-09T15:59:59.999Z',
+        types: ['comment'],
         type: 'comment',
+        devices: [],
+        roles: ['lead'],
         role: 'lead',
+        teams: ['Technical'],
         team: 'Technical',
+        page: 1,
+        pageSize: 25,
       },
     });
   });
 
-  it('rejects invalid parameters and inverted date ranges', () => {
-    expect(parseActivityFilters(new URLSearchParams({ userId: '0' }))).toMatchObject({ ok: false });
-    expect(parseActivityFilters(new URLSearchParams({ projectId: 'abc' }))).toMatchObject({ ok: false });
-    expect(parseActivityFilters(new URLSearchParams({ from: '2026-02-30' }))).toMatchObject({ ok: false });
-    expect(parseActivityFilters(new URLSearchParams({ from: '2026-12-10', to: '2026-12-01' }))).toMatchObject({ ok: false });
-    expect(parseActivityFilters(new URLSearchParams({ type: 'unknown' }))).toMatchObject({ ok: false });
-    expect(parseActivityFilters(new URLSearchParams({ role: 'superuser' }))).toMatchObject({ ok: false });
+  it('parses multi-select filters, device normalization, and pagination', () => {
+    const params = new URLSearchParams({
+      types: 'comment,clock',
+      devices: 'mobile,unknown',
+      projectIds: '3,7',
+      roles: 'admin,lead',
+      teams: 'Technical,Sales',
+      page: '2',
+      pageSize: '50',
+    });
+    const res = parseActivityFilters(params, fixedNow);
+    expect(res).toEqual({
+      ok: true,
+      filters: {
+        userId: null,
+        projectIds: [3, 7],
+        projectId: null,
+        from: null,
+        to: null,
+        fromIso: null,
+        toIso: null,
+        types: ['comment', 'clock'],
+        type: null,
+        devices: ['mobile', 'other'],
+        roles: ['admin', 'lead'],
+        role: null,
+        teams: ['Technical', 'Sales'],
+        team: null,
+        page: 2,
+        pageSize: 50,
+      },
+    });
+  });
+
+  it('enforces 365-day maximum history range with tech@romega-solutions.com notice', () => {
+    const okYear = parseActivityFilters(new URLSearchParams({
+      from: '2025-12-18',
+      to: '2026-12-18',
+    }), fixedNow);
+    expect(okYear.ok).toBe(true);
+
+    const tooOld = parseActivityFilters(new URLSearchParams({
+      from: '2025-12-17',
+      to: '2026-12-18',
+    }), fixedNow);
+    expect(tooOld.ok).toBe(false);
+    if (!tooOld.ok) expect(tooOld.error).toContain('tech@romega-solutions.com');
+  });
+
+  it('rejects invalid parameters, devices, pageSize, and inverted date ranges', () => {
+    expect(parseActivityFilters(new URLSearchParams({ userId: '0' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ projectId: 'abc' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ from: '2026-02-30' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ from: '2026-12-10', to: '2026-12-01' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ type: 'unknown' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ device: 'smartwatch' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ role: 'superuser' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ page: '0' }), fixedNow)).toMatchObject({ ok: false });
+    expect(parseActivityFilters(new URLSearchParams({ pageSize: '15' }), fixedNow)).toMatchObject({ ok: false });
+  });
+});
+
+describe('userColumnsOrFilter', () => {
+  it('builds validated PostgREST OR filter across multiple user columns', () => {
+    expect(userColumnsOrFilter(['user_id', 'supervisor_id', 'decided_by'], 12))
+      .toBe('user_id.eq.12,supervisor_id.eq.12,decided_by.eq.12');
+    expect(() => userColumnsOrFilter(['user_id'], 0)).toThrow();
   });
 });
 

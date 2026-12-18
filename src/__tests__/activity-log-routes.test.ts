@@ -107,6 +107,8 @@ describe('GET /api/admin/activity — work item entries', () => {
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
       presence_pings: { data: [] },
       audit_log: { data: [] },
     });
@@ -145,6 +147,8 @@ describe('GET /api/admin/activity — audit entries', () => {
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
       presence_pings: { data: [] },
       audit_log: { data: [
         { id: 7, actor_id: 1, action: 'user.updated', target_user_id: 9, created_at: '2026-10-19T16:55:03Z',
@@ -267,6 +271,8 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
       presence_pings: { data: [] },
       audit_log: { data: [] },
     });
@@ -274,17 +280,18 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
     const { GET } = await import('@/app/api/admin/activity/route');
     const res = await GET(new Request('http://localhost/api/admin/activity'));
     expect(res.status).toBe(200);
-    const body = await res.json() as { activities: Record<string, unknown>[]; projects: unknown[] };
+    const body = await res.json() as { activities: Record<string, unknown>[]; projects: unknown[]; roles: string[] };
 
     expect(chains.work_item_activity.neq).toHaveBeenCalledWith('action', 'commented');
     expect(chains.work_item_comments.is).toHaveBeenCalledWith('deleted_at', null);
-    expect(body.projects).toEqual([{ id: 3, name: 'RS Portal', identifier: 'RTS' }]);
+    expect(body.projects).toEqual([{ id: 3, name: 'RS Portal', identifier: 'RTS', archived: false }]);
+    expect(body.roles).toEqual(['admin', 'lead']);
 
     const sess = body.activities.find(a => a.id === 'sess-33');
     expect(sess).toMatchObject({
       type: 'session',
       sessionEvent: 'login',
-      description: 'Signed in',
+      description: 'Signed in to Portal',
       ip: '203.0.113.99',
       location: 'Manila, PH',
       deviceType: 'desktop',
@@ -340,6 +347,8 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
       weekly_reports: { data: [] },
       timesheets: { data: [] },
       attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
       presence_pings: { data: [] },
       audit_log: { data: [] },
     });
@@ -358,6 +367,236 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
     expect(filtered.status).toBe(200);
     const body = await filtered.json() as { activities: { id: string }[] };
     expect(body.activities.map(a => a.id)).toEqual(['wic-11']);
+  });
+
+  it('surfaces time correction and overtime requests under attendance and supports userId target matching', async () => {
+    mockCommon();
+    mockDb({
+      users: { data: [
+        { id: 1, name: 'Admin', role: 'admin', team: 'Management' },
+        { id: 2, name: 'Lead User', role: 'lead', team: 'Sales' },
+        { id: 7, name: 'Ricardo Salvador', role: 'ic', team: 'Sales' },
+      ] },
+      projects: { data: [] },
+      work_item_activity: { data: [] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: [] },
+      weekly_reports: { data: [] },
+      timesheets: { data: [] },
+      attendance: { data: [{ id: 1, edited_by: 1, edited_at: '2026-12-10T01:00:00Z', week_start: '2026-12-07' }] },
+      timesheet_edit_requests: { data: [
+        {
+          id: 21,
+          user_id: 7,
+          date: '2026-12-09',
+          reason: 'Forgot to clock out',
+          status: 'approved',
+          requested_at: '2026-12-10T02:00:00Z',
+          supervisor_id: 2,
+          supervisor_decision: 'approved',
+          supervisor_note: 'Confirmed shift',
+          supervisor_decided_at: '2026-12-10T03:00:00Z',
+          decided_by: 1,
+          decided_at: '2026-12-10T04:00:00Z',
+          decision_comment: 'Approved',
+        },
+        {
+          id: 22,
+          user_id: 7,
+          date: '2026-12-08',
+          reason: 'Wrong time',
+          status: 'denied',
+          requested_at: '2026-12-10T05:00:00Z',
+          supervisor_id: 2,
+          supervisor_decision: 'denied',
+          supervisor_note: 'Missing proof',
+          supervisor_decided_at: '2026-12-10T06:00:00Z',
+          decided_by: 2,
+          decided_at: '2026-12-10T06:00:00Z',
+          decision_comment: 'Missing proof',
+        },
+      ] },
+      overtime_requests: { data: [
+        {
+          id: 31,
+          user_id: 7,
+          week_start: '2026-12-07',
+          status: 'approved',
+          reason: 'Release support',
+          requested_at: '2026-12-10T07:00:00Z',
+          decided_by: 1,
+          decided_at: '2026-12-10T08:00:00Z',
+          granted_seconds: 7200,
+        },
+        {
+          id: 32,
+          user_id: 7,
+          week_start: '2026-12-14',
+          status: 'denied',
+          reason: 'Extra hours',
+          requested_at: '2026-12-10T09:00:00Z',
+          decided_by: 1,
+          decided_at: '2026-12-10T10:00:00Z',
+          granted_seconds: null,
+        },
+      ] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+    const res = await GET(new Request('http://localhost/api/admin/activity?type=attendance&userId=7'));
+    expect(res.status).toBe(200);
+    const body = await res.json() as { activities: Record<string, unknown>[] };
+
+    const ids = body.activities.map((a) => a.id);
+    expect(ids).toEqual([
+      'ot-dec-32',
+      'ot-req-32',
+      'ot-dec-31',
+      'ot-req-31',
+      'ter-sup-22',
+      'ter-req-22',
+      'ter-dec-21',
+      'ter-sup-21',
+      'ter-req-21',
+    ]);
+    expect(body.activities.find((a) => a.id === 'ot-dec-31')).toMatchObject({
+      description: 'Approved overtime request for Ricardo Salvador (week of 2026-12-07)',
+      targetUserId: 7,
+      targetUserName: 'Ricardo Salvador',
+      changes: expect.arrayContaining([
+        expect.objectContaining({ field: 'grantedHours', value: '+2h' }),
+      ]),
+    });
+    expect(body.activities.find((a) => a.id === 'ter-sup-22')).toMatchObject({
+      description: 'Declined time correction request for Ricardo Salvador (2026-12-08)',
+      targetUserId: 7,
+    });
+  });
+
+  it('filters by multi-select devices (mapping legacy unknown to other), multi-projects, roles, teams, and paginates', async () => {
+    mockCommon();
+    mockDb({
+      users: { data: [
+        { id: 1, name: 'Admin', role: 'founder', team: 'Management' },
+        { id: 2, name: 'Lead User', role: 'lead', team: 'Technical' },
+        { id: 3, name: 'Intern User', role: 'intern', team: 'HR' },
+      ] },
+      projects: { data: [
+        { id: 10, name: 'Zeta Project', identifier: 'ZP', archived: 1 },
+        { id: 11, name: 'Alpha Project', identifier: 'AP', archived: 0 },
+      ] },
+      work_item_activity: { data: [
+        { id: 1, actor_id: 2, action: 'created', work_item_id: 1, from_value: null, to_value: null, created_at: '2026-12-10T10:00:00Z', work_items: { id: 1, project_id: 10, sequence_id: 1, name: 'Old', projects: { id: 10, name: 'Zeta Project', identifier: 'ZP' } } },
+        { id: 2, actor_id: 2, action: 'created', work_item_id: 2, from_value: null, to_value: null, created_at: '2026-12-10T11:00:00Z', work_items: { id: 2, project_id: 11, sequence_id: 1, name: 'New', projects: { id: 11, name: 'Alpha Project', identifier: 'AP' } } },
+      ] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: [
+        { id: 1, user_id: 1, event_type: 'login', ip: '1.1.1.1', country: 'PH', region: null, city: 'Manila', device_type: 'mobile', browser: 'XiaoMiBrowser 135', os: 'Android', created_at: '2026-12-10T12:00:00Z' },
+        { id: 2, user_id: 2, event_type: 'login', ip: '2.2.2.2', country: 'PH', region: null, city: 'Manila', device_type: 'unknown', browser: null, os: null, created_at: '2026-12-10T13:00:00Z' },
+        { id: 3, user_id: 3, event_type: 'login', ip: '3.3.3.3', country: 'PH', region: null, city: 'Manila', device_type: 'desktop', browser: 'Chrome 131', os: 'macOS', created_at: '2026-12-10T14:00:00Z' },
+      ] },
+      weekly_reports: { data: [] },
+      timesheets: { data: [] },
+      attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+
+    const devRes = await GET(new Request('http://localhost/api/admin/activity?devices=mobile,other&page=1&pageSize=25'));
+    expect(devRes.status).toBe(200);
+    const devBody = await devRes.json() as {
+      activities: { id: string; deviceType: string }[];
+      totalCount: number;
+      totalPages: number;
+      roles: string[];
+      projects: { id: number; archived: boolean }[];
+    };
+    expect(devBody.activities.map((a) => [a.id, a.deviceType])).toEqual([
+      ['sess-2', 'other'],
+      ['sess-1', 'mobile'],
+    ]);
+    expect(devBody.totalCount).toBe(2);
+    expect(devBody.totalPages).toBe(1);
+    expect(devBody.roles).toEqual(['admin', 'lead', 'intern']);
+    expect(devBody.projects).toEqual([
+      { id: 11, name: 'Alpha Project', identifier: 'AP', archived: false },
+      { id: 10, name: 'Zeta Project', identifier: 'ZP', archived: true },
+    ]);
+
+    const projRes = await GET(new Request('http://localhost/api/admin/activity?projectIds=10,11'));
+    expect(projRes.status).toBe(200);
+    const projBody = await projRes.json() as { activities: { id: string }[] };
+    expect(projBody.activities.map((a) => a.id)).toEqual(['wia-2', 'wia-1']);
+  });
+
+  it('paginates across pages using page and pageSize=25|50|100', async () => {
+    mockCommon();
+    const sessions = Array.from({ length: 27 }, (_, idx) => {
+      const n = idx + 1;
+      const day = String(Math.floor(idx / 24) + 10).padStart(2, '0');
+      const hour = String(idx % 24).padStart(2, '0');
+      return {
+        id: n,
+        user_id: 1,
+        event_type: 'login',
+        ip: '1.1.1.1',
+        country: 'PH',
+        region: null,
+        city: 'Manila',
+        device_type: 'desktop',
+        browser: 'Chrome 131',
+        os: 'macOS',
+        created_at: `2026-12-${day}T${hour}:00:00Z`,
+      };
+    });
+    mockDb({
+      users: { data: [{ id: 1, name: 'Admin', role: 'admin', team: 'Management' }] },
+      projects: { data: [] },
+      work_item_activity: { data: [] },
+      work_item_comments: { data: [] },
+      project_comments: { data: [] },
+      user_session_events: { data: sessions },
+      weekly_reports: { data: [] },
+      timesheets: { data: [] },
+      attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
+      presence_pings: { data: [] },
+      audit_log: { data: [] },
+    });
+
+    const { GET } = await import('@/app/api/admin/activity/route');
+    const p1 = await (await GET(new Request('http://localhost/api/admin/activity?page=1&pageSize=25'))).json() as {
+      activities: { id: string }[];
+      totalCount: number;
+      page: number;
+      pageSize: number;
+      totalPages: number;
+    };
+    expect(p1.activities).toHaveLength(25);
+    expect(p1.totalCount).toBe(27);
+    expect(p1.page).toBe(1);
+    expect(p1.pageSize).toBe(25);
+    expect(p1.totalPages).toBe(2);
+
+    const p2 = await (await GET(new Request('http://localhost/api/admin/activity?page=2&pageSize=25'))).json() as {
+      activities: { id: string }[];
+      totalCount: number;
+      page: number;
+      totalPages: number;
+    };
+    expect(p2.activities.map((a) => a.id)).toEqual(['sess-2', 'sess-1']);
+    expect(p2.totalCount).toBe(27);
+    expect(p2.page).toBe(2);
+    expect(p2.totalPages).toBe(2);
   });
 
   it('includes clock-in/out IP, geo, device/browser, auto/admin sources, and falls back pre-migration', async () => {
@@ -415,6 +654,8 @@ describe('GET /api/admin/activity — sessions, comments, and filters', () => {
         },
       ] },
       attendance: { data: [] },
+      timesheet_edit_requests: { data: [] },
+      overtime_requests: { data: [] },
       presence_pings: { data: [] },
       audit_log: { data: [] },
     });

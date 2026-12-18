@@ -1,7 +1,13 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 
-export type DeviceType = 'desktop' | 'mobile' | 'tablet' | 'unknown';
+export type DeviceType = 'desktop' | 'mobile' | 'tablet' | 'other';
+export const DEVICE_TYPES = ['desktop', 'mobile', 'tablet', 'other'] as const;
 export type SessionEventType = 'login' | 'logout';
+
+export function normalizeDeviceType(raw: string | null | undefined): DeviceType {
+  if (raw === 'desktop' || raw === 'mobile' || raw === 'tablet') return raw;
+  return 'other';
+}
 
 export interface GeoTelemetry {
   ip: string | null;
@@ -132,6 +138,12 @@ function parseBrowserFromUa(ua: string): string | null {
     [/FBAV\/(\d+)/i, 'Facebook'],
     [/Instagram\s+(\d+)/i, 'Instagram'],
     [/DuckDuckGo\/(\d+)/i, 'DuckDuckGo'],
+    [/XiaoMiBrowser\/(\d+)/i, 'XiaoMiBrowser'],
+    [/MiuiBrowser\/(\d+)/i, 'MiuiBrowser'],
+    [/HeyTapBrowser\/(\d+)/i, 'HeyTapBrowser'],
+    [/VivoBrowser\/(\d+)/i, 'VivoBrowser'],
+    [/HuaweiBrowser\/(\d+)/i, 'HuaweiBrowser'],
+    [/UCBrowser\/(\d+)/i, 'UCBrowser'],
     [/Edg(?:A|iOS)?\/(\d+)/i, 'Edge'],
     [/(?:OPR|Opera)\/(\d+)/i, 'Opera'],
     [/SamsungBrowser\/(\d+)/i, 'Samsung Internet'],
@@ -147,27 +159,53 @@ function parseBrowserFromUa(ua: string): string | null {
   if (/FBAN|FBAV/i.test(ua)) return 'Facebook';
   if (/Instagram/i.test(ua)) return 'Instagram';
   if (/DuckDuckGo/i.test(ua)) return 'DuckDuckGo';
+  if (/XiaoMiBrowser/i.test(ua)) return 'XiaoMiBrowser';
+  if (/MiuiBrowser/i.test(ua)) return 'MiuiBrowser';
   if (/Safari\//i.test(ua) && !/Chrome|CriOS|Chromium/i.test(ua)) return 'Safari';
   return null;
 }
 
-export function parseClientTelemetry(headers: Headers): ClientTelemetry {
+const OTHER_DEVICE_UA_RE = /smart-?tv|smarttv|tizen|web0s|webos|bravia|aftb|aftm|aftt|afts|googletv|appletv|roku|crkey|viera|netcast|hbbtv|playstation|xbox|nintendo/i;
+const MOBILE_ONLY_BROWSER_RE = /xiaomibrowser|miuibrowser|heytapbrowser|vivobrowser|huaweibrowser|ucbrowser|opera mini/i;
+
+export function parseClientTelemetry(
+  headers: Headers,
+  opts?: { isTouchMac?: boolean },
+): ClientTelemetry {
   const ua = headers.get('user-agent') ?? '';
   const chMobile = headers.get('sec-ch-ua-mobile')?.trim() ?? '';
   const chPlatform = headers.get('sec-ch-ua-platform');
   const chUa = headers.get('sec-ch-ua');
 
-  let deviceType: DeviceType = 'unknown';
-  if (/ipad|tablet|playbook|silk\//i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua))) {
+  let os = parseSecChPlatform(chPlatform) ?? parseOsFromUa(ua);
+  const browser = parseBrowserFromSecChUa(chUa) ?? parseBrowserFromUa(ua);
+
+  const isMobileOnlyBrowser = MOBILE_ONLY_BROWSER_RE.test(`${ua} ${chUa ?? ''} ${browser ?? ''}`);
+  const isTouchMacMatch = opts?.isTouchMac === true && (os === 'macOS' || /macintosh|mac os x/i.test(ua));
+
+  let deviceType: DeviceType = 'other';
+  if (OTHER_DEVICE_UA_RE.test(ua)) {
+    deviceType = 'other';
+  } else if (
+    /ipad|tablet|playbook|silk\//i.test(ua)
+    || (!isMobileOnlyBrowser && /android/i.test(ua) && !/mobile/i.test(ua))
+    || isTouchMacMatch
+  ) {
     deviceType = 'tablet';
-  } else if (chMobile === '?1' || /iphone|ipod|mobile|windows phone|iemobile|opera mini/i.test(ua)) {
+    if (isTouchMacMatch) {
+      os = 'iPadOS';
+    }
+  } else if (
+    chMobile === '?1'
+    || /iphone|ipod|mobile|windows phone|iemobile|opera mini/i.test(ua)
+    || isMobileOnlyBrowser
+    || os === 'iOS'
+    || (os === 'Android' && !/tablet|pad/i.test(ua))
+  ) {
     deviceType = 'mobile';
   } else if (chMobile === '?0' || /windows nt|macintosh|mac os x|linux x86_64|x11|cros/i.test(ua)) {
     deviceType = 'desktop';
   }
-
-  const os = parseSecChPlatform(chPlatform) ?? parseOsFromUa(ua);
-  const browser = parseBrowserFromSecChUa(chUa) ?? parseBrowserFromUa(ua);
 
   return { deviceType, browser, os };
 }
@@ -195,7 +233,7 @@ export function formatDeviceLabel(deviceType: DeviceType | string | null | undef
     case 'desktop': return 'Desktop';
     case 'mobile': return 'Mobile';
     case 'tablet': return 'Tablet';
-    default: return 'Unknown';
+    default: return 'Other';
   }
 }
 
@@ -210,9 +248,7 @@ export function formatDeviceSummary(client: {
   os?: string | null;
 }): string | null {
   const browserOs = formatBrowserOs(client);
-  const deviceLabel = client.deviceType && client.deviceType !== 'unknown'
-    ? formatDeviceLabel(client.deviceType)
-    : null;
+  const deviceLabel = client.deviceType ? formatDeviceLabel(client.deviceType) : null;
   if (browserOs && deviceLabel) return `${browserOs} (${deviceLabel})`;
   return browserOs ?? deviceLabel ?? null;
 }
@@ -240,9 +276,12 @@ export interface ClockOutTelemetryPayload {
   clock_out_source: 'user';
 }
 
-export function buildClockInTelemetry(headers: Headers): ClockInTelemetryPayload {
+export function buildClockInTelemetry(
+  headers: Headers,
+  opts?: { isTouchMac?: boolean },
+): ClockInTelemetryPayload {
   const geo = extractGeoFromHeaders(headers);
-  const client = parseClientTelemetry(headers);
+  const client = parseClientTelemetry(headers, opts);
   return {
     clock_in_ip: geo.ip,
     clock_in_country: geo.country,
@@ -254,9 +293,12 @@ export function buildClockInTelemetry(headers: Headers): ClockInTelemetryPayload
   };
 }
 
-export function buildClockOutTelemetry(headers: Headers): ClockOutTelemetryPayload {
+export function buildClockOutTelemetry(
+  headers: Headers,
+  opts?: { isTouchMac?: boolean },
+): ClockOutTelemetryPayload {
   const geo = extractGeoFromHeaders(headers);
-  const client = parseClientTelemetry(headers);
+  const client = parseClientTelemetry(headers, opts);
   return {
     clock_out_ip: geo.ip,
     clock_out_country: geo.country,
@@ -274,6 +316,7 @@ export async function recordSessionEvent(opts: {
   eventType: SessionEventType;
   headers: Headers;
   dedupeWindowMs?: number;
+  isTouchMac?: boolean;
 }): Promise<void> {
   try {
     const admin = createAdminClient();
@@ -294,7 +337,7 @@ export async function recordSessionEvent(opts: {
     }
 
     const geo = extractGeoFromHeaders(opts.headers);
-    const client = parseClientTelemetry(opts.headers);
+    const client = parseClientTelemetry(opts.headers, { isTouchMac: opts.isTouchMac });
     const { error } = await admin.from('user_session_events').insert({
       user_id: opts.userId,
       event_type: opts.eventType,

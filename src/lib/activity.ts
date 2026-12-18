@@ -1,5 +1,6 @@
-import { isValidYmd } from '@/lib/pht';
+import { addDaysYmd, isValidYmd, phtToday } from '@/lib/pht';
 import type { AppRole } from '@/lib/rbac';
+import { DEVICE_TYPES, type DeviceType } from '@/lib/request-telemetry';
 
 export const ACTIVITY_TYPES = [
   'session',
@@ -14,19 +15,52 @@ export const ACTIVITY_TYPES = [
 
 export type ActivityType = (typeof ACTIVITY_TYPES)[number];
 
+export const ACTIVITY_PAGE_SIZES = [25, 50, 100] as const;
+export type ActivityPageSize = (typeof ACTIVITY_PAGE_SIZES)[number];
+export const ACTIVITY_MAX_RANGE_DAYS = 365;
+export const ACTIVITY_ROLES_ORDER: readonly AppRole[] = ['admin', 'lead', 'ic', 'intern'];
+export const ACTIVITY_LIMIT_NOTICE =
+  'Activity logs are limited to the last 1 year (365 days). For older logs, contact tech@romega-solutions.com.';
+
 const ACTIVITY_TYPE_SET = new Set<string>(ACTIVITY_TYPES);
-const APP_ROLES = new Set<string>(['admin', 'lead', 'ic', 'intern']);
+const DEVICE_TYPE_SET = new Set<string>(DEVICE_TYPES);
+const APP_ROLES = new Set<string>(ACTIVITY_ROLES_ORDER);
+const PAGE_SIZE_SET = new Set<number>(ACTIVITY_PAGE_SIZES);
+const DAY_MS = 86_400_000;
 
 export interface ParsedActivityFilters {
   userId: number | null;
+  projectIds: number[];
   projectId: number | null;
   from: string | null;
   to: string | null;
   fromIso: string | null;
   toIso: string | null;
+  types: ActivityType[];
   type: ActivityType | null;
+  devices: DeviceType[];
+  roles: AppRole[];
   role: AppRole | null;
+  teams: string[];
   team: string | null;
+  page: number;
+  pageSize: ActivityPageSize;
+}
+
+function collectParamList(searchParams: URLSearchParams, pluralKey: string, singularKey: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const key of [pluralKey, singularKey]) {
+    for (const raw of searchParams.getAll(key)) {
+      for (const part of raw.split(',')) {
+        const trimmed = part.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
 }
 
 // Pure validation for the admin activity feed's optional ?userId= filter.
@@ -41,12 +75,19 @@ export function parseActivityUserId(
 
 export function parseActivityFilters(
   searchParams: URLSearchParams,
+  now: Date = new Date(),
 ): { ok: true; filters: ParsedActivityFilters } | { ok: false; error: string } {
   const userParsed = parseActivityUserId(searchParams.get('userId'));
   if (!userParsed.ok) return { ok: false, error: 'Invalid userId' };
 
-  const projectParsed = parseActivityUserId(searchParams.get('projectId'));
-  if (!projectParsed.ok) return { ok: false, error: 'Invalid projectId' };
+  const projectIds: number[] = [];
+  for (const rawProj of collectParamList(searchParams, 'projectIds', 'projectId')) {
+    const parsedProj = parseActivityUserId(rawProj);
+    if (!parsedProj.ok || parsedProj.userId == null) {
+      return { ok: false, error: 'Invalid projectId' };
+    }
+    if (!projectIds.includes(parsedProj.userId)) projectIds.push(parsedProj.userId);
+  }
 
   const rawFrom = searchParams.get('from')?.trim() ?? '';
   const rawTo = searchParams.get('to')?.trim() ?? '';
@@ -56,35 +97,92 @@ export function parseActivityFilters(
     return { ok: false, error: 'from date must be on or before to date' };
   }
 
-  const rawType = searchParams.get('type')?.trim() ?? '';
-  let type: ActivityType | null = null;
-  if (rawType && rawType !== 'all') {
+  const todayYmd = phtToday(now);
+  const minAllowedYmd = addDaysYmd(todayYmd, -ACTIVITY_MAX_RANGE_DAYS);
+  if ((rawFrom && rawFrom < minAllowedYmd) || (rawTo && rawTo < minAllowedYmd)) {
+    return { ok: false, error: ACTIVITY_LIMIT_NOTICE };
+  }
+  if (rawFrom && rawTo) {
+    const spanDays = Math.round(
+      (Date.parse(`${rawTo}T00:00:00Z`) - Date.parse(`${rawFrom}T00:00:00Z`)) / DAY_MS,
+    );
+    if (spanDays > ACTIVITY_MAX_RANGE_DAYS) {
+      return { ok: false, error: ACTIVITY_LIMIT_NOTICE };
+    }
+  }
+
+  const types: ActivityType[] = [];
+  for (const rawType of collectParamList(searchParams, 'types', 'type')) {
+    if (rawType === 'all') continue;
     if (!ACTIVITY_TYPE_SET.has(rawType)) return { ok: false, error: 'Invalid activity type' };
-    type = rawType as ActivityType;
+    const t = rawType as ActivityType;
+    if (!types.includes(t)) types.push(t);
   }
 
-  const rawRole = searchParams.get('role')?.trim().toLowerCase() ?? '';
-  let role: AppRole | null = null;
-  if (rawRole) {
-    if (!APP_ROLES.has(rawRole)) return { ok: false, error: 'Invalid role' };
-    role = rawRole as AppRole;
+  const devices: DeviceType[] = [];
+  for (const rawDev of collectParamList(searchParams, 'devices', 'device')) {
+    const lowered = rawDev.toLowerCase();
+    if (lowered === 'all') continue;
+    const mapped = lowered === 'unknown' ? 'other' : lowered;
+    if (!DEVICE_TYPE_SET.has(mapped)) return { ok: false, error: 'Invalid device type' };
+    const dev = mapped as DeviceType;
+    if (!devices.includes(dev)) devices.push(dev);
   }
 
-  const rawTeam = searchParams.get('team')?.trim() ?? '';
-  const team = rawTeam ? rawTeam.slice(0, 120) : null;
+  const roles: AppRole[] = [];
+  for (const rawRole of collectParamList(searchParams, 'roles', 'role')) {
+    const lowered = rawRole.toLowerCase();
+    if (lowered === 'all') continue;
+    if (!APP_ROLES.has(lowered)) return { ok: false, error: 'Invalid role' };
+    const r = lowered as AppRole;
+    if (!roles.includes(r)) roles.push(r);
+  }
+
+  const teams: string[] = [];
+  for (const rawTeam of collectParamList(searchParams, 'teams', 'team')) {
+    const clean = rawTeam.slice(0, 120);
+    if (clean && !teams.includes(clean)) teams.push(clean);
+  }
+
+  const rawPage = searchParams.get('page')?.trim() ?? '';
+  let page = 1;
+  if (rawPage) {
+    const parsedPage = Number(rawPage);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return { ok: false, error: 'Invalid page' };
+    }
+    page = parsedPage;
+  }
+
+  const rawPageSize = searchParams.get('pageSize')?.trim() ?? '';
+  let pageSize: ActivityPageSize = 25;
+  if (rawPageSize) {
+    const parsedPageSize = Number(rawPageSize);
+    if (!Number.isInteger(parsedPageSize) || !PAGE_SIZE_SET.has(parsedPageSize)) {
+      return { ok: false, error: 'Invalid pageSize' };
+    }
+    pageSize = parsedPageSize as ActivityPageSize;
+  }
 
   return {
     ok: true,
     filters: {
       userId: userParsed.userId,
-      projectId: projectParsed.userId,
+      projectIds,
+      projectId: projectIds.length === 1 ? projectIds[0] : null,
       from: rawFrom || null,
       to: rawTo || null,
       fromIso: rawFrom ? new Date(`${rawFrom}T00:00:00+08:00`).toISOString() : null,
       toIso: rawTo ? new Date(`${rawTo}T23:59:59.999+08:00`).toISOString() : null,
-      type,
-      role,
-      team,
+      types,
+      type: types.length === 1 ? types[0] : null,
+      devices,
+      roles,
+      role: roles.length === 1 ? roles[0] : null,
+      teams,
+      team: teams.length === 1 ? teams[0] : null,
+      page,
+      pageSize,
     },
   };
 }
@@ -115,6 +213,13 @@ export function toCommentExcerpt(
 export function auditUserFilter(userId: number): string {
   if (!Number.isInteger(userId) || userId <= 0) throw new Error('auditUserFilter: invalid user id');
   return `actor_id.eq.${userId},target_user_id.eq.${userId}`;
+}
+
+export function userColumnsOrFilter(columns: readonly string[], userId: number): string {
+  if (!Number.isInteger(userId) || userId <= 0 || columns.length === 0) {
+    throw new Error('userColumnsOrFilter: invalid arguments');
+  }
+  return columns.map((col) => `${col}.eq.${userId}`).join(',');
 }
 
 // One field-level change in an activity entry's details dropdown. Values are

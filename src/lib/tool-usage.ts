@@ -5,7 +5,7 @@ import {
   SIDEBAR_TOOLS,
   type SidebarSection,
 } from '@/lib/tool-catalog';
-import type { DeviceType } from '@/lib/request-telemetry';
+type ToolUsageDeviceType = 'desktop' | 'mobile' | 'tablet' | 'unknown';
 
 export type ToolUsageStatus = 'high' | 'healthy' | 'low' | 'unused';
 
@@ -121,7 +121,7 @@ export function classifyToolUsageStatus(
   return 'healthy';
 }
 
-function normalizeDeviceType(raw: string | null | undefined): DeviceType {
+function normalizeDeviceType(raw: string | null | undefined): ToolUsageDeviceType {
   if (raw === 'desktop' || raw === 'mobile' || raw === 'tablet') return raw;
   return 'unknown';
 }
@@ -145,7 +145,7 @@ export function aggregateToolUsage(opts: {
   const perToolVisits = new Map<string, number>();
   const perToolUsers = new Map<string, Set<number>>();
   const perToolLastUsed = new Map<string, string>();
-  const perToolDevices = new Map<string, Record<DeviceType, number>>();
+  const perToolDevices = new Map<string, Record<ToolUsageDeviceType, number>>();
   const globalUniqueUsers = new Set<number>();
 
   for (const ev of opts.events) {

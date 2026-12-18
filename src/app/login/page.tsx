@@ -5,6 +5,7 @@ import Image from 'next/image';
 import { useSearchParams } from 'next/navigation';
 import { Loader2, CheckSquare, Clock, FileText, BarChart2 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { detectTouchMac } from '@/lib/client-device';
 
 export default function LoginPage() {
   return (
@@ -73,7 +74,7 @@ function LoginContent() {
       await fetch('/api/telemetry/session', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ eventType: 'login' }),
+        body: JSON.stringify({ eventType: 'login', isTouchMac: detectTouchMac() }),
         keepalive: true,
       }).catch(() => {});
       window.location.href = '/dashboard';
