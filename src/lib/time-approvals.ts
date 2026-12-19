@@ -9,27 +9,32 @@
 //      timesheet.
 //
 // Rules:
-//   - When the supervisor is an admin or the founder (both normalize to the
-//     admin role), or there is no usable supervisor, the request starts at the
-//     admin step.
-//   - Admins (founder included) may decide any open request, at either step.
-//     An admin decision is always the final, admin-step decision.
+//   - Requests always start with the requester's primary supervisor (Reports To
+//     from user_reporting), even when that supervisor holds an admin role. Only
+//     when there is no active supervisor (e.g. the founder) or the supervisor
+//     is the requester themselves does a request start at the admin step.
+//   - While a request is waiting on the supervisor, only that recorded
+//     supervisor may decide Step 1 (other admins cannot bypass Step 1).
+//   - Once the supervisor approves Step 1, a DIFFERENT admin completes Step 2.
+//     An admin who approved Step 1 cannot also approve/decline Step 2.
 //   - Nobody decides their own request, admins included.
-//   - Every decision needs a note: a reason to reject, a short note to approve.
+//   - Every decision needs a note: a reason to reject, a verification note to
+//     approve.
 //   - A supervisor who hasn't acted after 2 working days (Mon–Fri, Manila
 //     time) gets one reminder.
 
-import { normalizeRole, type AppRole } from '@/lib/rbac';
+import type { AppRole } from '@/lib/rbac';
 
 export type TimeEditStage = 'supervisor' | 'admin' | 'done';
 export type TimeEditStatus = 'pending' | 'approved' | 'denied' | 'cancelled';
 export type TimeEditAction = 'approve' | 'deny';
 
 export type TimeEditRequestState = {
-  userId:       number;
-  status:       string;
-  stage:        string | null;
-  supervisorId: number | null;
+  userId:              number;
+  status:              string;
+  stage:               string | null;
+  supervisorId:        number | null;
+  supervisorDecision?: string | null;
 };
 
 export type Approver = { id: number; role: AppRole };
@@ -45,11 +50,8 @@ export function initialStage(
   requesterId: number,
   supervisor: { id: number; role: string | null; isActive: boolean } | null,
 ): { stage: Exclude<TimeEditStage, 'done'>; supervisorId: number | null } {
-  if (!supervisor || supervisor.id === requesterId) {
+  if (!supervisor || supervisor.id === requesterId || !supervisor.isActive) {
     return { stage: 'admin', supervisorId: supervisor?.id ?? null };
-  }
-  if (!supervisor.isActive || normalizeRole(supervisor.role) === 'admin') {
-    return { stage: 'admin', supervisorId: supervisor.id };
   }
   return { stage: 'supervisor', supervisorId: supervisor.id };
 }
@@ -66,27 +68,54 @@ export function effectiveStage(req: Pick<TimeEditRequestState, 'status' | 'stage
   return 'admin';
 }
 
+export type DecisionDenyReason =
+  | 'already_decided'
+  | 'self_approval'
+  | 'waiting_for_supervisor'
+  | 'conflict_of_interest'
+  | 'forbidden';
+
 export type DecisionCheck =
   | { ok: true; step: 'supervisor' | 'admin' }
-  | { ok: false; status: 403 | 409; error: string };
+  | { ok: false; status: 403 | 409; reason: DecisionDenyReason; error: string };
 
 /**
- * May `actor` decide this request right now, and as which step? Admins always
- * decide as the admin step; the recorded supervisor decides only while the
- * request waits on them.
+ * May `actor` decide this request right now, and as which step?
+ * Step 1 waits strictly for the recorded supervisor (even if they are also an
+ * admin). Step 2 requires an admin who did not already approve Step 1.
  */
 export function checkDecisionRights(req: TimeEditRequestState, actor: Approver): DecisionCheck {
   const stage = effectiveStage(req);
-  if (stage === 'done') return { ok: false, status: 409, error: 'This request has already been decided.' };
+  if (stage === 'done') {
+    return { ok: false, status: 409, reason: 'already_decided', error: 'This request has already been decided.' };
+  }
   if (actor.id === req.userId) {
-    return { ok: false, status: 403, error: 'You can’t approve or reject your own request.' };
+    return { ok: false, status: 403, reason: 'self_approval', error: 'You cannot approve or reject your own request.' };
   }
-  if (actor.role === 'admin') return { ok: true, step: 'admin' };
-  if (stage === 'supervisor' && req.supervisorId === actor.id) return { ok: true, step: 'supervisor' };
-  if (stage === 'admin' && req.supervisorId === actor.id) {
-    return { ok: false, status: 409, error: 'This request is already with an admin.' };
+  if (stage === 'supervisor') {
+    if (req.supervisorId === actor.id) return { ok: true, step: 'supervisor' };
+    return {
+      ok: false,
+      status: 403,
+      reason: 'waiting_for_supervisor',
+      error: 'Waiting for the requester’s immediate supervisor to review first.',
+    };
   }
-  return { ok: false, status: 403, error: 'Only the requester’s supervisor or an admin can decide this request.' };
+  if (actor.role === 'admin') {
+    if (req.supervisorId === actor.id && req.supervisorDecision === 'approved') {
+      return {
+        ok: false,
+        status: 403,
+        reason: 'conflict_of_interest',
+        error: 'You already approved this request as immediate supervisor. Another admin must complete the final review.',
+      };
+    }
+    return { ok: true, step: 'admin' };
+  }
+  if (req.supervisorId === actor.id) {
+    return { ok: false, status: 409, reason: 'already_decided', error: 'This request is already with an admin.' };
+  }
+  return { ok: false, status: 403, reason: 'forbidden', error: 'Only an admin can decide this request.' };
 }
 
 /** Validates the note every decision needs. Returns the trimmed note or an error. */
@@ -97,7 +126,7 @@ export function validateDecisionNote(action: TimeEditAction, raw: unknown): { ok
       ok: false,
       error: action === 'deny'
         ? 'A reason is required to reject a request.'
-        : 'A short note is required to approve a request (one word is fine).',
+        : 'A verification note is required to approve a request.',
     };
   }
   if (note.length > NOTE_MAX_LENGTH) {
@@ -116,16 +145,22 @@ export function decisionUpdate(
   actorId: number,
   note: string,
   nowIso: string,
+  proof?: { path: string | null; name: string | null },
 ): { update: Record<string, string | number | null>; applyTimesheet: boolean; final: boolean } {
   if (step === 'supervisor') {
     if (action === 'approve') {
+      const update: Record<string, string | number | null> = {
+        stage: 'admin',
+        supervisor_decision: 'approved',
+        supervisor_note: note,
+        supervisor_decided_at: nowIso,
+      };
+      if (proof?.path) {
+        update.supervisor_document_path = proof.path;
+        update.supervisor_document_name = proof.name;
+      }
       return {
-        update: {
-          stage: 'admin',
-          supervisor_decision: 'approved',
-          supervisor_note: note,
-          supervisor_decided_at: nowIso,
-        },
+        update,
         applyTimesheet: false,
         final: false,
       };

@@ -138,6 +138,8 @@ export const timesheetEditRequests = pgTable('timesheet_edit_requests', {
   supervisorId:         integer('supervisor_id').references(() => users.id, { onDelete: 'set null' }),
   supervisorDecision:   text('supervisor_decision'),         // approved | denied
   supervisorNote:       text('supervisor_note'),
+  supervisorDocumentPath: text('supervisor_document_path'),
+  supervisorDocumentName: text('supervisor_document_name'),
   supervisorDecidedAt:  text('supervisor_decided_at'),
   supervisorRemindedAt: text('supervisor_reminded_at'),
 }, (t) => [
