@@ -35,15 +35,13 @@ describe('initialStage (skip rule)', () => {
     expect(initialStage(REQUESTER, { id: LEAD, role: 'ic', isActive: true }).stage).toBe('supervisor');
   });
 
-  it('skips to the admin step when the supervisor is the founder', () => {
+  it('keeps the supervisor step when the primary supervisor is the founder or an admin', () => {
     expect(initialStage(REQUESTER, { id: FOUNDER, role: 'founder', isActive: true }))
-      .toEqual({ stage: 'admin', supervisorId: FOUNDER });
-    expect(initialStage(REQUESTER, { id: FOUNDER, role: 'ceo', isActive: true }).stage).toBe('admin');
-  });
-
-  it('skips to the admin step when the supervisor is an admin', () => {
+      .toEqual({ stage: 'supervisor', supervisorId: FOUNDER });
+    expect(initialStage(REQUESTER, { id: FOUNDER, role: 'ceo', isActive: true }))
+      .toEqual({ stage: 'supervisor', supervisorId: FOUNDER });
     expect(initialStage(REQUESTER, { id: ADMIN, role: 'admin', isActive: true }))
-      .toEqual({ stage: 'admin', supervisorId: ADMIN });
+      .toEqual({ stage: 'supervisor', supervisorId: ADMIN });
   });
 
   it('goes to admins when there is no usable supervisor', () => {
@@ -93,10 +91,38 @@ describe('checkDecisionRights', () => {
     if (!res.ok) expect(res.status).toBe(409);
   });
 
-  it('lets admins and the founder decide any open request, always as the admin step', () => {
-    expect(checkDecisionRights(pending(), { id: ADMIN, role: 'admin' })).toEqual({ ok: true, step: 'admin' });
+  it('blocks other admins from bypassing Step 1 while waiting on the supervisor', () => {
+    const res = checkDecisionRights(pending(), { id: ADMIN, role: 'admin' });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.status).toBe(403);
+      expect(res.reason).toBe('waiting_for_supervisor');
+    }
+    const founderRes = checkDecisionRights(pending(), { id: FOUNDER, role: normalizeRole('founder') });
+    expect(founderRes.ok).toBe(false);
+    if (!founderRes.ok) {
+      expect(founderRes.status).toBe(403);
+      expect(founderRes.reason).toBe('waiting_for_supervisor');
+    }
+  });
+
+  it('lets an admin-role primary supervisor decide Step 1 as supervisor, then blocks them on Step 2 (conflict of interest)', () => {
+    const step1 = pending({ stage: 'supervisor', supervisorId: ADMIN });
+    expect(checkDecisionRights(step1, { id: ADMIN, role: 'admin' })).toEqual({ ok: true, step: 'supervisor' });
+
+    const step2 = pending({ stage: 'admin', supervisorId: ADMIN, supervisorDecision: 'approved' });
+    const conflict = checkDecisionRights(step2, { id: ADMIN, role: 'admin' });
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) {
+      expect(conflict.status).toBe(403);
+      expect(conflict.reason).toBe('conflict_of_interest');
+    }
+
+    expect(checkDecisionRights(step2, { id: FOUNDER, role: 'admin' })).toEqual({ ok: true, step: 'admin' });
+  });
+
+  it('lets an admin decide Step 2 when they were not the approving supervisor', () => {
     expect(checkDecisionRights(pending({ stage: 'admin' }), { id: ADMIN, role: 'admin' })).toEqual({ ok: true, step: 'admin' });
-    expect(checkDecisionRights(pending(), { id: FOUNDER, role: normalizeRole('founder') })).toEqual({ ok: true, step: 'admin' });
   });
 
   it('blocks self-approval, admins included', () => {
@@ -145,6 +171,19 @@ describe('decisionUpdate', () => {
     expect(d.final).toBe(false);
     expect(d.update).toEqual({ stage: 'admin', supervisor_decision: 'approved', supervisor_note: 'ok', supervisor_decided_at: now });
     expect(d.update).not.toHaveProperty('status');
+
+    const withProof = decisionUpdate('supervisor', 'approve', LEAD, 'Verified via Teams', now, {
+      path: 'time-edits/48/teams-proof.png',
+      name: 'teams-proof.png',
+    });
+    expect(withProof.update).toEqual({
+      stage: 'admin',
+      supervisor_decision: 'approved',
+      supervisor_note: 'Verified via Teams',
+      supervisor_decided_at: now,
+      supervisor_document_path: 'time-edits/48/teams-proof.png',
+      supervisor_document_name: 'teams-proof.png',
+    });
   });
 
   it('supervisor rejection is final and closes the request', () => {

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Clock, AlertTriangle, Pencil, CheckCircle2, XCircle, Hourglass, Paperclip, CalendarClock } from 'lucide-react';
+import { Clock, AlertTriangle, Pencil, CheckCircle2, XCircle, Hourglass, Paperclip, CalendarClock, HelpCircle } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -233,6 +233,7 @@ function RequestModal({ session, onClose, onSaved }: { session: MySession; onClo
   const [outVal, setOutVal] = useState(originalOut);
   const [reason, setReason] = useState('');
   const [file, setFile]     = useState<File | null>(null);
+  const [showDocTip, setShowDocTip] = useState(false);
   const [busy, setBusy]     = useState(false);
   const [error, setError]   = useState<string | null>(null);
 
@@ -305,7 +306,26 @@ function RequestModal({ session, onClose, onSaved }: { session: MySession; onClo
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="te-doc" className="text-(--rs-neutral-grey-700) font-medium">Supporting document <span className="text-(--rs-neutral-grey-400)">(optional)</span></Label>
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor="te-doc" className="text-(--rs-neutral-grey-700) font-medium">
+                Supporting document <span className="text-(--rs-neutral-grey-400)">(optional)</span>
+              </Label>
+              <button
+                type="button"
+                onClick={() => setShowDocTip(v => !v)}
+                aria-expanded={showDocTip}
+                aria-label="What supporting proof to attach"
+                title="Attach proof such as an MS Teams activity screenshot, power/ISP outage advisory, Portal activity, or medical certificate."
+                className="inline-flex h-4 w-4 items-center justify-center rounded-full text-(--rs-neutral-grey-500) hover:text-(--rs-primary-600) cursor-pointer"
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {showDocTip && (
+              <p className="rounded-md border border-(--rs-primary-200) bg-(--rs-primary-50) px-2.5 py-2 text-[11px] leading-relaxed text-(--rs-primary-800)">
+                Attach proof that helps your supervisor and admin verify your time (e.g., MS Teams activity screenshot, power/ISP outage advisory, Portal activity, or medical certificate).
+              </p>
+            )}
             <input
               id="te-doc" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,image/heic"
               onChange={e => setFile(e.target.files?.[0] ?? null)}

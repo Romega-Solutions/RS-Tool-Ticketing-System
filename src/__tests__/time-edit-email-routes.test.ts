@@ -240,13 +240,13 @@ describe('supervisor approval', () => {
   it('is in-app only: no HTML email on mid-step approve, with or without the new path', async () => {
     env({});
     await setup(makeDb(), SUPERVISOR);
-    expect((await decide({ id: 7, action: 'approve', comment: 'Confirmed.' })).status).toBe(200);
+    expect((await decide({ id: 7, action: 'approve', comment: 'Confirmed.', verifiedFootprint: true })).status).toBe(200);
     expect(sent).toHaveLength(0);
 
     vi.resetModules();
     env(NEW_ON);
     await setup(makeDb(), SUPERVISOR);
-    expect((await decide({ id: 7, action: 'approve', comment: 'Confirmed.' })).status).toBe(200);
+    expect((await decide({ id: 7, action: 'approve', comment: 'Confirmed.', verifiedFootprint: true })).status).toBe(200);
     expect(sent).toHaveLength(0);
   });
 });

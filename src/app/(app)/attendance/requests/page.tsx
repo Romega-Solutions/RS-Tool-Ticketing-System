@@ -52,39 +52,47 @@ export default async function TimeEditRequestsPage() {
 
   const requests: QueueRequest[] = await Promise.all(rows.map(async (r) => {
     const docPath = (r.document_path as string | null) ?? null;
-    const documentUrl = docPath ? await signTimesheetEditDocument(docPath) : null;
+    const supDocPath = (r.supervisor_document_path as string | null) ?? null;
+    const [documentUrl, supervisorDocumentUrl] = await Promise.all([
+      docPath ? signTimesheetEditDocument(docPath) : Promise.resolve(null),
+      supDocPath ? signTimesheetEditDocument(supDocPath) : Promise.resolve(null),
+    ]);
     const state = {
-      userId:       r.user_id as number,
-      status:       r.status as string,
-      stage:        (r.stage as string | null) ?? null,
-      supervisorId: (r.supervisor_id as number | null) ?? null,
+      userId:             r.user_id as number,
+      status:             r.status as string,
+      stage:              (r.stage as string | null) ?? null,
+      supervisorId:       (r.supervisor_id as number | null) ?? null,
+      supervisorDecision: (r.supervisor_decision as string | null) ?? null,
     };
     const rights = checkDecisionRights(state, { id: session.id, role: session.role });
     const supervisorId = state.supervisorId;
     return {
-      id:                  r.id as number,
-      requesterName:       nameOf.get(r.user_id as number) ?? 'Unknown',
-      isOwn:               r.user_id === session.id,
-      date:                r.date as string,
-      currentClockIn:      (r.current_clock_in as string | null) ?? null,
-      currentClockOut:     (r.current_clock_out as string | null) ?? null,
-      requestedClockIn:    (r.requested_clock_in as string | null) ?? null,
-      requestedClockOut:   (r.requested_clock_out as string | null) ?? null,
-      reason:              r.reason as string,
-      documentName:        (r.document_name as string | null) ?? null,
+      id:                     r.id as number,
+      requesterName:          nameOf.get(r.user_id as number) ?? 'Unknown',
+      isOwn:                  r.user_id === session.id,
+      date:                   r.date as string,
+      currentClockIn:         (r.current_clock_in as string | null) ?? null,
+      currentClockOut:        (r.current_clock_out as string | null) ?? null,
+      requestedClockIn:       (r.requested_clock_in as string | null) ?? null,
+      requestedClockOut:      (r.requested_clock_out as string | null) ?? null,
+      reason:                 r.reason as string,
+      documentName:           (r.document_name as string | null) ?? null,
       documentUrl,
-      status:              r.status as QueueRequest['status'],
-      stage:               effectiveStage(state),
-      stageLabel:          stageLabel(state),
-      actAs:               rights.ok ? rights.step : null,
-      requestedAt:         r.requested_at as string,
-      supervisorName:      supervisorId != null ? (nameOf.get(supervisorId) ?? null) : null,
-      supervisorDecision:  (r.supervisor_decision as QueueRequest['supervisorDecision']) ?? null,
-      supervisorNote:      (r.supervisor_note as string | null) ?? null,
-      supervisorDecidedAt: (r.supervisor_decided_at as string | null) ?? null,
-      decidedAt:           (r.decided_at as string | null) ?? null,
-      decisionComment:     (r.decision_comment as string | null) ?? null,
-      decidedByName:       r.decided_by != null ? (nameOf.get(r.decided_by as number) ?? null) : null,
+      status:                 r.status as QueueRequest['status'],
+      stage:                  effectiveStage(state),
+      stageLabel:             stageLabel(state),
+      actAs:                  rights.ok ? rights.step : null,
+      conflictOfInterest:     !rights.ok && rights.reason === 'conflict_of_interest',
+      requestedAt:            r.requested_at as string,
+      supervisorName:         supervisorId != null ? (nameOf.get(supervisorId) ?? null) : null,
+      supervisorDecision:     (r.supervisor_decision as QueueRequest['supervisorDecision']) ?? null,
+      supervisorNote:         (r.supervisor_note as string | null) ?? null,
+      supervisorDocumentName: (r.supervisor_document_name as string | null) ?? null,
+      supervisorDocumentUrl,
+      supervisorDecidedAt:    (r.supervisor_decided_at as string | null) ?? null,
+      decidedAt:              (r.decided_at as string | null) ?? null,
+      decisionComment:        (r.decision_comment as string | null) ?? null,
+      decidedByName:          r.decided_by != null ? (nameOf.get(r.decided_by as number) ?? null) : null,
     };
   }));
 

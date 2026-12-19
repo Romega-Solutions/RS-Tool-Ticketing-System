@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { route, requireSession } from '@/lib/api';
+import { isAllowedTimesheetEditDoc, uploadTimesheetEditDocument } from '@/lib/storage';
 import { computeOvertime } from '@/lib/utils';
 import { weeklySecondsForUser, baseWeeklySecondsForUser } from '@/lib/overtime-server';
 import { notifyTimeEditDecided, notifyTimeEditForwarded, notifyTimeEditRequested } from '@/lib/notifications';
@@ -11,28 +12,53 @@ import { activeAdminIds, fmtDateLabel, loadDirectory } from '@/lib/time-approval
 
 export const runtime = 'nodejs';
 
+const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+
 // POST /api/attendance/edit-requests — decide one step of a pending
 // time-correction request.
-//   { id, action: 'approve' | 'deny', comment }
-// Steps: the requester's supervisor (main lead) first, then an admin. Admins
-// (founder included) may decide any open request, which counts as the admin
-// step. A supervisor rejection is final; a supervisor approval hands the
-// request to the admins. Only an admin approval applies the requested times to
-// the timesheet (recomputing duration + weekly overtime, stamping
-// editedBy/editedAt). Every decision needs a note, and nobody decides their
-// own request.
+//   JSON or multipart/form-data:
+//   { id, action: 'approve' | 'deny', comment, verifiedFootprint?, document? }
+// Steps: the requester's primary supervisor (Reports To) first, even when that
+// supervisor is an admin. A supervisor rejection is final; a supervisor
+// approval requires a digital-footprint verification checkbox + note (plus
+// optional proof upload) and hands the request to a DIFFERENT admin. Only an
+// admin approval applies the requested times to the timesheet (recomputing
+// duration + weekly overtime, stamping editedBy/editedAt).
 export const POST = route(async (req: Request) => {
   const session = await requireSession();
 
-  let body: { id?: number; action?: string; comment?: string } = {};
-  try { body = await req.json(); } catch { body = {}; }
+  const contentType = req.headers.get('content-type') ?? '';
+  let rawId: unknown;
+  let action: string | undefined;
+  let rawComment: unknown;
+  let verifiedFootprint = false;
+  let file: File | null = null;
 
-  const id = Number(body.id);
-  const action = body.action;
+  if (contentType.includes('multipart/form-data')) {
+    const form = await req.formData().catch(() => null);
+    if (!form) {
+      return NextResponse.json({ error: 'Expected valid multipart form data' }, { status: 400 });
+    }
+    rawId = form.get('id');
+    action = String(form.get('action') ?? '');
+    rawComment = form.get('comment');
+    verifiedFootprint = String(form.get('verifiedFootprint') ?? '') === 'true';
+    const doc = form.get('document');
+    if (doc instanceof File && doc.size > 0) file = doc;
+  } else {
+    let body: { id?: unknown; action?: string; comment?: unknown; verifiedFootprint?: unknown } = {};
+    try { body = await req.json(); } catch { body = {}; }
+    rawId = body.id;
+    action = body.action;
+    rawComment = body.comment;
+    verifiedFootprint = body.verifiedFootprint === true;
+  }
+
+  const id = Number(rawId);
   if (!Number.isInteger(id) || id <= 0 || (action !== 'approve' && action !== 'deny')) {
     return NextResponse.json({ error: 'id and action ("approve" | "deny") are required' }, { status: 400 });
   }
-  const noteCheck = validateDecisionNote(action, body.comment);
+  const noteCheck = validateDecisionNote(action, rawComment);
   if (!noteCheck.ok) return NextResponse.json({ error: noteCheck.error }, { status: 400 });
   const comment = noteCheck.note;
 
@@ -47,18 +73,49 @@ export const POST = route(async (req: Request) => {
 
   const rights = checkDecisionRights(
     {
-      userId:       reqRow.user_id,
-      status:       reqRow.status,
-      stage:        reqRow.stage ?? null,
-      supervisorId: reqRow.supervisor_id ?? null,
+      userId:             reqRow.user_id,
+      status:             reqRow.status,
+      stage:              reqRow.stage ?? null,
+      supervisorId:       reqRow.supervisor_id ?? null,
+      supervisorDecision: reqRow.supervisor_decision ?? null,
     },
     { id: session.id, role: session.role },
   );
   if (!rights.ok) return NextResponse.json({ error: rights.error }, { status: rights.status });
 
+  let supervisorProof: { path: string | null; name: string | null } | undefined;
+  if (rights.step === 'supervisor' && action === 'approve') {
+    if (!verifiedFootprint) {
+      return NextResponse.json(
+        { error: 'Please confirm that you verified the employee’s digital footprint before forwarding to Admin.' },
+        { status: 400 },
+      );
+    }
+    if (file) {
+      if (!isAllowedTimesheetEditDoc(file)) {
+        return NextResponse.json(
+          { error: 'Attachment must be a PDF or image (PNG/JPG/WEBP/HEIC).' },
+          { status: 400 },
+        );
+      }
+      if (file.size > MAX_DOC_BYTES) {
+        return NextResponse.json({ error: 'Attachment must be under 10 MB.' }, { status: 400 });
+      }
+      const up = await uploadTimesheetEditDocument({ userId: session.id, file });
+      supervisorProof = { path: up.path, name: up.name };
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const dateLabel = fmtDateLabel(reqRow.date);
-  const { update, applyTimesheet } = decisionUpdate(rights.step, action, session.id, comment, nowIso);
+  const { update, applyTimesheet } = decisionUpdate(
+    rights.step,
+    action,
+    session.id,
+    comment,
+    nowIso,
+    supervisorProof,
+  );
 
   // Saves the decision only if the request is still where we found it, so two
   // people deciding at once can't both win.
