@@ -345,9 +345,10 @@ export async function notifyFormReminder(event: FormReminderEvent): Promise<Onbo
 // Account-setup email — sent through the existing GENERIC n8n sender
 // "OpenClaw - Send Email via Gmail" (webhook path /webhook/openclaw-send-email,
 // wired via N8N_ACCOUNT_SETUP_URL). Contract: POST { to, subject, body } → it
-// sends `body` as a PLAIN-TEXT Gmail and responds { status: 'sent' | 'error' }.
-// The app owns + renders the template (src/lib/email-templates.ts); n8n only
-// sends. Same fire-and-forget, never-throws, 8s-ceiling contract as above.
+// builds a multipart Gmail message from `body` and responds with
+// { status: 'sent' | 'error' }. The app owns + renders the template
+// (src/lib/email-templates.ts); n8n adds the sender and subject prefix.
+// This call awaits the webhook response with an 8s timeout.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function sendAccountSetupEmail(msg: {
@@ -394,12 +395,11 @@ export async function sendAccountSetupEmail(msg: {
 // account-setup webhook (N8N_ACCOUNT_SETUP_URL).
 //
 // Contract: POST { to, subject, body, html, cc? }.
-//   - `cc` (optional) is a comma-separated address list. The n8n Gmail node
-//     must map it to its CC option; until it does, CC is silently dropped.
-//   - `body` carries the PLAIN-TEXT version. The current OpenClaw Gmail node
-//     sends `body` as text, so recipients get a readable email even on the
-//     fallback webhook (never a wall of raw HTML tags).
-//   - `html` carries the branded HTML for an HTML-capable sender to render.
+//   - `cc` (optional) is a comma-separated address list. The supplied OpenClaw
+//     workflow snapshot maps it to the MIME Cc header; live wiring is unverified.
+//   - `body` carries the plain-text version.
+//   - `html` carries branded HTML. The OpenClaw workflow uses it when present
+//     and renders `body` as readable HTML otherwise.
 //
 // `sendEmail` is FIRE-AND-FORGET: returns void, never throws, never blocks the caller. The
 // HTTP POST runs in the background — callers must NOT await delivery — so that

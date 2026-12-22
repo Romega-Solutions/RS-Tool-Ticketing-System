@@ -29,7 +29,9 @@ Getting in takes one click:
 
 Your role and details are already set up, so you'll land straight in your workspace.
 
-Need a hand? See the quick guide at {{guide_link}}, or just reply to this email.
+Need a hand? See the quick guide at {{guide_link}}.
+
+Please do not reply to this automated message.
 
 — The Romega Solutions team`,
 };
@@ -253,6 +255,7 @@ export function renderNotificationEmail(input: {
       `border-collapse:separate;background:#f9fafb;padding:6px 14px">${rows}</table>`;
   }
   inner += ctaButton(actionUrl, 'Open in Romega Portal');
+  inner += `<div style="margin-top:18px;font-size:12px;line-height:1.5;color:#6b7280">Please do not reply to this automated message.</div>`;
 
   // ── Plain text (fallback) ──
   const lines: string[] = [title];
@@ -264,7 +267,7 @@ export function renderNotificationEmail(input: {
     lines.push(`Priority: ${priorityLabel(task.priority)}`);
     lines.push(`Due Date: ${dueLabel(task.dueDate)}`);
   }
-  lines.push('', `Open in Romega Portal: ${actionUrl}`, '', '— Romega Solutions');
+  lines.push('', `Open in Romega Portal: ${actionUrl}`, '', '— Romega Solutions', 'Please do not reply to this automated message.');
 
   return { subject: title, html: wrapHtml(inner), text: lines.join('\n') };
 }

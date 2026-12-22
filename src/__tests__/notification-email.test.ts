@@ -195,6 +195,8 @@ describe('renderNotificationEmail', () => {
     expect(r.html).not.toContain('Priority');
     expect(r.html).toContain('Open in Romega Portal');
     expect(r.html).toContain('https://portal.romega-solutions.com/projects/7');
+    expect(r.html).toContain('Please do not reply to this automated message.');
+    expect(r.text).toContain('Please do not reply to this automated message.');
   });
 
   it('escapes hostile task content (no raw markup injection)', () => {

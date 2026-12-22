@@ -1,0 +1,239 @@
+{
+    "name":  "Portal HTML email (time-edit)",
+    "nodes":  [
+                  {
+                      "id":  "a1",
+                      "name":  "Webhook",
+                      "type":  "n8n-nodes-base.webhook",
+                      "typeVersion":  2,
+                      "position":  [
+                                       0,
+                                       0
+                                   ],
+                      "webhookId":  "portal-html-email-time-edit",
+                      "parameters":  {
+                                         "httpMethod":  "POST",
+                                         "path":  "portal-html-email-time-edit",
+                                         "responseMode":  "responseNode",
+                                         "options":  {
+
+                                                     }
+                                     }
+                  },
+                  {
+                      "id":  "a2",
+                      "name":  "Validate",
+                      "type":  "n8n-nodes-base.if",
+                      "typeVersion":  2,
+                      "position":  [
+                                       220,
+                                       0
+                                   ],
+                      "parameters":  {
+                                         "conditions":  {
+                                                            "options":  {
+                                                                            "caseSensitive":  true,
+                                                                            "leftValue":  "",
+                                                                            "typeValidation":  "loose",
+                                                                            "version":  1
+                                                                        },
+                                                            "combinator":  "and",
+                                                            "conditions":  [
+                                                                               {
+                                                                                   "id":  "c1",
+                                                                                   "leftValue":  "={{ $json.body.to }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty",
+                                                                                                    "singleValue":  true
+                                                                                                }
+                                                                               },
+                                                                               {
+                                                                                   "id":  "c2",
+                                                                                   "leftValue":  "={{ $json.body.subject }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty",
+                                                                                                    "singleValue":  true
+                                                                                                }
+                                                                               },
+                                                                               {
+                                                                                   "id":  "c3",
+                                                                                   "leftValue":  "={{ $json.body.html }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty",
+                                                                                                    "singleValue":  true
+                                                                                                }
+                                                                               }
+                                                                           ]
+                                                        },
+                                         "options":  {
+
+                                                     }
+                                     }
+                  },
+                  {
+                      "id":  "a3build",
+                      "name":  "Build MIME (notifications@)",
+                      "type":  "n8n-nodes-base.code",
+                      "typeVersion":  2,
+                      "position":  [
+                                       440,
+                                       -100
+                                   ],
+                      "parameters":  {
+                                         "mode":  "runOnceForAllItems",
+                                         "language":  "javaScript",
+                                         "jsCode":  "\nconst body = $input.first().json.body || {};\nconst to = String(body.to || \u0027\u0027).trim();\nconst cc = String(body.cc || \u0027\u0027).trim();\nlet subject = String(body.subject || \u0027\u0027);\n// Same prefix-only logic as the previous Gmail node\nif (!(subject.startsWith(\u0027[TEST] [Romega Portal]\u0027) || subject.startsWith(\u0027[Romega Portal]\u0027))) {\n  if (subject.startsWith(\u0027[TEST]\u0027)) {\n    subject = \u0027[TEST] [Romega Portal] \u0027 + subject.slice(6).trimStart();\n  } else {\n    subject = \u0027[Romega Portal] \u0027 + subject;\n  }\n}\nconst html = String(body.html || \u0027\u0027);\nconst text = String(body.text || body.body || \u0027\u0027).trim() || html.replace(/\u003c[^\u003e]+\u003e/g, \u0027 \u0027).replace(/\\s+/g, \u0027 \u0027).trim();\n\nconst fromName = \u0027Romega Solutions\u0027;\nconst fromEmail = \u0027notifications@romega-solutions.com\u0027;\nconst boundary = \u0027romega_alt_\u0027 + Date.now().toString(36);\n\nfunction encodeSubject(s) {\n  // RFC 2047 if non-ascii; otherwise leave as-is\n  if (/^[\\x20-\\x7E]*$/.test(s)) return s;\n  return \u0027=?UTF-8?B?\u0027 + Buffer.from(s, \u0027utf8\u0027).toString(\u0027base64\u0027) + \u0027?=\u0027;\n}\n\nfunction b64(s) {\n  return Buffer.from(s, \u0027utf8\u0027).toString(\u0027base64\u0027).replace(/.{76}(?=.)/g, \u0027$\u0026\\r\\n\u0027);\n}\n\nconst headers = [\n  `From: ${fromName} \u003c${fromEmail}\u003e`,\n  `To: ${to}`,\n];\nif (cc) headers.push(`Cc: ${cc}`);\nheaders.push(`Subject: ${encodeSubject(subject)}`);\nheaders.push(\u0027MIME-Version: 1.0\u0027);\nheaders.push(`Content-Type: multipart/alternative; boundary=\"${boundary}\"`);\n\nconst parts = [\n  `--${boundary}`,\n  \u0027Content-Type: text/plain; charset=\"UTF-8\"\u0027,\n  \u0027Content-Transfer-Encoding: base64\u0027,\n  \u0027\u0027,\n  b64(text),\n  `--${boundary}`,\n  \u0027Content-Type: text/html; charset=\"UTF-8\"\u0027,\n  \u0027Content-Transfer-Encoding: base64\u0027,\n  \u0027\u0027,\n  b64(html),\n  `--${boundary}--`,\n  \u0027\u0027,\n];\n\nconst mime = headers.join(\u0027\\r\\n\u0027) + \u0027\\r\\n\\r\\n\u0027 + parts.join(\u0027\\r\\n\u0027);\nconst raw = Buffer.from(mime, \u0027utf8\u0027)\n  .toString(\u0027base64\u0027)\n  .replace(/\\+/g, \u0027-\u0027)\n  .replace(/\\//g, \u0027_\u0027)\n  .replace(/=+$/g, \u0027\u0027);\n\nreturn [{\n  json: {\n    raw,\n    to,\n    cc,\n    subject,\n    from: `${fromName} \u003c${fromEmail}\u003e`,\n  }\n}];\n"
+                                     }
+                  },
+                  {
+                      "id":  "a3",
+                      "name":  "Send via Gmail API",
+                      "type":  "n8n-nodes-base.httpRequest",
+                      "typeVersion":  4.2,
+                      "position":  [
+                                       660,
+                                       -100
+                                   ],
+                      "onError":  "continueErrorOutput",
+                      "credentials":  {
+                                          "gmailOAuth2":  {
+                                                              "id":  "REPLACE_ME",
+                                                              "name":  "n8n info gmail"
+                                                          }
+                                      },
+                      "parameters":  {
+                                         "method":  "POST",
+                                         "url":  "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                                         "authentication":  "predefinedCredentialType",
+                                         "nodeCredentialType":  "gmailOAuth2",
+                                         "sendBody":  true,
+                                         "specifyBody":  "json",
+                                         "jsonBody":  "={{ { raw: $json.raw } }}",
+                                         "options":  {
+
+                                                     }
+                                     }
+                  },
+                  {
+                      "id":  "a4",
+                      "name":  "Respond 200",
+                      "type":  "n8n-nodes-base.respondToWebhook",
+                      "typeVersion":  1,
+                      "position":  [
+                                       880,
+                                       -200
+                                   ],
+                      "parameters":  {
+                                         "respondWith":  "json",
+                                         "responseBody":  "={{ { ok: true, to: $(\u0027Webhook\u0027).item.json.body.to, from: \u0027Romega Solutions \u003cnotifications@romega-solutions.com\u003e\u0027, id: $json.id, sent_at: $now.toISO() } }}",
+                                         "options":  {
+
+                                                     }
+                                     }
+                  },
+                  {
+                      "id":  "a5",
+                      "name":  "Respond 500",
+                      "type":  "n8n-nodes-base.respondToWebhook",
+                      "typeVersion":  1,
+                      "position":  [
+                                       880,
+                                       0
+                                   ],
+                      "parameters":  {
+                                         "respondWith":  "json",
+                                         "responseBody":  "={{ { ok: false, error: \u0027send failed: \u0027 + ($json.error?.message || $json.message || JSON.stringify($json).slice(0,200) || \u0027unknown\u0027) } }}",
+                                         "options":  {
+                                                         "responseCode":  500
+                                                     }
+                                     }
+                  },
+                  {
+                      "id":  "a6",
+                      "name":  "Respond 400",
+                      "type":  "n8n-nodes-base.respondToWebhook",
+                      "typeVersion":  1,
+                      "position":  [
+                                       440,
+                                       150
+                                   ],
+                      "parameters":  {
+                                         "respondWith":  "json",
+                                         "responseBody":  "={{ { ok: false, error: \u0027Missing required fields: to, subject, html\u0027 } }}",
+                                         "options":  {
+                                                         "responseCode":  400
+                                                     }
+                                     }
+                  }
+              ],
+    "connections":  {
+                        "Webhook":  {
+                                        "main":  [
+                                                     [
+                                                         {
+                                                             "node":  "Validate",
+                                                             "type":  "main",
+                                                             "index":  0
+                                                         }
+                                                     ]
+                                                 ]
+                                    },
+                        "Validate":  {
+                                         "main":  [
+                                                      [
+                                                          {
+                                                              "node":  "Build MIME (notifications@)",
+                                                              "type":  "main",
+                                                              "index":  0
+                                                          }
+                                                      ],
+                                                      [
+                                                          {
+                                                              "node":  "Respond 400",
+                                                              "type":  "main",
+                                                              "index":  0
+                                                          }
+                                                      ]
+                                                  ]
+                                     },
+                        "Build MIME (notifications@)":  {
+                                                            "main":  [
+                                                                         [
+                                                                             {
+                                                                                 "node":  "Send via Gmail API",
+                                                                                 "type":  "main",
+                                                                                 "index":  0
+                                                                             }
+                                                                         ]
+                                                                     ]
+                                                        },
+                        "Send via Gmail API":  {
+                                                   "main":  [
+                                                                [
+                                                                    {
+                                                                        "node":  "Respond 200",
+                                                                        "type":  "main",
+                                                                        "index":  0
+                                                                    }
+                                                                ],
+                                                                [
+                                                                    {
+                                                                        "node":  "Respond 500",
+                                                                        "type":  "main",
+                                                                        "index":  0
+                                                                    }
+                                                                ]
+                                                            ]
+                                               }
+                    },
+    "settings":  {
+                     "executionOrder":  "v1"
+                 },
+    "active":  false
+}

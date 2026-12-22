@@ -82,6 +82,7 @@ the value configured in Vercel).
 | `docs/SETUP_AUDIT.md` | Current state of the repo + drift checklist |
 | `docs/PLANE_DECOMMISSION_AUDIT.md` | Plane.so teardown |
 | `docs/SUPABASE_AUDIT.md` | Supabase schema / migration audit |
+| `docs/PORTAL_EMAIL_DELIVERY.md` | Automated portal email sender and workflow exports |
 | `docs/LMS_BUILD_PLAN.md` | LMS design |
 | `docs/INTERNAL_PM_BUILD_PLAN.md` | In-app PM / tickets design |
 | `docs/RECRUITMENT_AI_AGENT_BUILD_PLAN.md` | ATS / recruiting automation |

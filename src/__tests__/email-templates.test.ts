@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolvePlaceholders } from '@/lib/email-templates';
+import { DEFAULT_ACCOUNT_SETUP, resolvePlaceholders } from '@/lib/email-templates';
 
 const baseCtx = {
   name: 'Jane Dela Cruz',
@@ -9,6 +9,13 @@ const baseCtx = {
   loginLink: 'https://app.example.com/login',
   guideLink: 'https://app.example.com/guide',
 };
+
+it('uses do-not-reply guidance in the built-in account setup email', () => {
+  const rendered = resolvePlaceholders(DEFAULT_ACCOUNT_SETUP, baseCtx);
+  expect(rendered.text).toContain('Please do not reply to this automated message.');
+  expect(rendered.html).toContain('Please do not reply to this automated message.');
+  expect(rendered.text).not.toMatch(/just reply to this email/i);
+});
 
 describe('resolvePlaceholders — recipient details', () => {
   it('substitutes {{first_name}} (first token of name) in the subject', () => {

@@ -1,0 +1,218 @@
+{
+    "name":  "OpenClaw - Send Email via Gmail",
+    "nodes":  [
+                  {
+                      "parameters":  {
+                                         "httpMethod":  "POST",
+                                         "path":  "openclaw-send-email",
+                                         "responseMode":  "responseNode",
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "id":  "d61b39c3-9f36-416c-9f01-7034e9c7287b",
+                      "name":  "Webhook",
+                      "type":  "n8n-nodes-base.webhook",
+                      "typeVersion":  2,
+                      "position":  [
+                                       -448,
+                                       112
+                                   ],
+                      "webhookId":  "openclaw-send-email"
+                  },
+                  {
+                      "parameters":  {
+                                         "conditions":  {
+                                                            "options":  {
+                                                                            "caseSensitive":  true,
+                                                                            "leftValue":  "",
+                                                                            "typeValidation":  "strict",
+                                                                            "version":  1
+                                                                        },
+                                                            "conditions":  [
+                                                                               {
+                                                                                   "id":  "check-to",
+                                                                                   "leftValue":  "={{ $json.body.to }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty"
+                                                                                                }
+                                                                               },
+                                                                               {
+                                                                                   "id":  "check-subject",
+                                                                                   "leftValue":  "={{ $json.body.subject }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty"
+                                                                                                }
+                                                                               },
+                                                                               {
+                                                                                   "id":  "check-body",
+                                                                                   "leftValue":  "={{ $json.body.body }}",
+                                                                                   "rightValue":  "",
+                                                                                   "operator":  {
+                                                                                                    "type":  "string",
+                                                                                                    "operation":  "notEmpty"
+                                                                                                }
+                                                                               }
+                                                                           ],
+                                                            "combinator":  "and"
+                                                        },
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "id":  "e0557090-176d-4dbd-a551-cd0891403c7d",
+                      "name":  "Validate Payload",
+                      "type":  "n8n-nodes-base.if",
+                      "typeVersion":  2,
+                      "position":  [
+                                       -224,
+                                       112
+                                   ]
+                  },
+                  {
+                      "parameters":  {
+                                         "respondWith":  "json",
+                                         "responseBody":  "={{ { \"status\": \"sent\", \"to\": $(\u0027Webhook\u0027).first().json.body.to, \"subject\": $(\u0027Build MIME (notifications@)\u0027).first().json.subject, \"from\": $(\u0027Build MIME (notifications@)\u0027).first().json.from, \"id\": $json.id, \"sent_at\": $now.toISO(), \"meta\": $(\u0027Webhook\u0027).first().json.body.meta || {} } }}",
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "id":  "aa98ee9f-5dda-4535-b26c-023e638b6236",
+                      "name":  "Respond Success",
+                      "type":  "n8n-nodes-base.respondToWebhook",
+                      "typeVersion":  1,
+                      "position":  [
+                                       224,
+                                       0
+                                   ]
+                  },
+                  {
+                      "parameters":  {
+                                         "respondWith":  "json",
+                                         "responseBody":  "={{ { \"status\": \"error\", \"message\": $json.error ? \u0027Gmail API send failed\u0027 : \u0027Missing required fields: to, subject, or body\u0027, \"error\": $json.error || null, \"received\": $(\u0027Webhook\u0027).first().json.body } }}",
+                                         "options":  {
+                                                         "responseCode":  400
+                                                     }
+                                     },
+                      "id":  "ab25259b-f02b-4ced-a8ae-61fabd91fac4",
+                      "name":  "Respond Error",
+                      "type":  "n8n-nodes-base.respondToWebhook",
+                      "typeVersion":  1,
+                      "position":  [
+                                       0,
+                                       240
+                                   ]
+                  },
+                  {
+                      "id":  "b8d40662-3931-4d0e-bf08-e01bd2c765dd-mime",
+                      "name":  "Build MIME (notifications@)",
+                      "type":  "n8n-nodes-base.code",
+                      "typeVersion":  2,
+                      "position":  [
+                                       0,
+                                       0
+                                   ],
+                      "parameters":  {
+                                         "jsCode":  "const src = ($input.first().json.body || {});\nconst to = String(src.to || \u0027\u0027).trim();\nconst cc = String(src.cc || \u0027\u0027).trim();\nconst bcc = String(src.bcc || \u0027\u0027).trim();\nlet subject = String(src.subject || \u0027\u0027);\nif (!(subject.startsWith(\u0027[TEST] [Romega Portal]\u0027) || subject.startsWith(\u0027[Romega Portal]\u0027))) {\n  subject = subject.startsWith(\u0027[TEST]\u0027) ? \u0027[TEST] [Romega Portal] \u0027 + subject.slice(6).trimStart() : \u0027[Romega Portal] \u0027 + subject;\n}\nconst raw0 = String(src.body || \u0027\u0027);\nconst esc = s =\u003e s.replace(/\u0026/g,\u0027\u0026amp;\u0027).replace(/\u003c/g,\u0027\u0026lt;\u0027).replace(/\u003e/g,\u0027\u0026gt;\u0027);\nconst srcHtml = typeof src.html === \u0027string\u0027 ? src.html.trim() : \u0027\u0027;\nconst IS_HTML = srcHtml.length \u003e 0;\nconst html = IS_HTML ? srcHtml : \u0027\u003cpre style=\"font-family:inherit;white-space:pre-wrap\"\u003e\u0027 + esc(raw0) + \u0027\u003c/pre\u003e\u0027;\nconst text = (IS_HTML \u0026\u0026 raw0.trim()) ? raw0 : IS_HTML ? srcHtml.replace(/\u003cbr\\s*\\/?\u003e/gi,\u0027\\n\u0027).replace(/\u003c\\/p\u003e/gi,\u0027\\n\\n\u0027).replace(/\u003c[^\u003e]+\u003e/g,\u0027\u0027).replace(/[ \\t]+/g,\u0027 \u0027).replace(/\\n\\s*\\n\\s*\\n+/g,\u0027\\n\\n\u0027).trim() : raw0;\nconst fromHdr = \u0027Romega Solutions \u003cnotifications@romega-solutions.com\u003e\u0027;\nconst boundary = \u0027romega_alt_\u0027 + Date.now().toString(36);\nconst encSub = s =\u003e /^[\\x20-\\x7E]*$/.test(s) ? s : \u0027=?UTF-8?B?\u0027 + Buffer.from(s,\u0027utf8\u0027).toString(\u0027base64\u0027) + \u0027?=\u0027;\nconst b64 = s =\u003e Buffer.from(s,\u0027utf8\u0027).toString(\u0027base64\u0027).replace(/.{76}(?=.)/g,\u0027$\u0026\\r\\n\u0027);\nconst h = [\u0027From: \u0027 + fromHdr, \u0027To: \u0027 + to];\nif (cc) h.push(\u0027Cc: \u0027 + cc);\nif (bcc) h.push(\u0027Bcc: \u0027 + bcc);\nh.push(\u0027Subject: \u0027 + encSub(subject), \u0027MIME-Version: 1.0\u0027, \u0027Content-Type: multipart/alternative; boundary=\"\u0027 + boundary + \u0027\"\u0027);\nconst parts = [\u0027--\u0027+boundary,\u0027Content-Type: text/plain; charset=\"UTF-8\"\u0027,\u0027Content-Transfer-Encoding: base64\u0027,\u0027\u0027,b64(text),\u0027--\u0027+boundary,\u0027Content-Type: text/html; charset=\"UTF-8\"\u0027,\u0027Content-Transfer-Encoding: base64\u0027,\u0027\u0027,b64(html),\u0027--\u0027+boundary+\u0027--\u0027,\u0027\u0027];\nconst raw = Buffer.from(h.join(\u0027\\r\\n\u0027) + \u0027\\r\\n\\r\\n\u0027 + parts.join(\u0027\\r\\n\u0027),\u0027utf8\u0027).toString(\u0027base64\u0027).replace(/\\+/g,\u0027-\u0027).replace(/\\//g,\u0027_\u0027).replace(/=+$/g,\u0027\u0027);\nreturn [{ json: { ...src, raw, to, cc, subject, from: fromHdr, html_mode: IS_HTML ? \u0027passthrough\u0027 : \u0027plain_pre\u0027 } }];"
+                                     }
+                  },
+                  {
+                      "id":  "b8d40662-3931-4d0e-bf08-e01bd2c765dd-http",
+                      "name":  "Send via Gmail API",
+                      "type":  "n8n-nodes-base.httpRequest",
+                      "typeVersion":  4.2,
+                      "position":  [
+                                       220,
+                                       0
+                                   ],
+                      "onError":  "continueErrorOutput",
+                      "credentials":  {
+                                          "gmailOAuth2":  {
+                                                              "id":  "REPLACE_ME",
+                                                              "name":  "n8n info gmail"
+                                                          }
+                                      },
+                      "parameters":  {
+                                         "method":  "POST",
+                                         "url":  "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                                         "authentication":  "predefinedCredentialType",
+                                         "nodeCredentialType":  "gmailOAuth2",
+                                         "sendBody":  true,
+                                         "specifyBody":  "json",
+                                         "jsonBody":  "={{ { raw: $json.raw } }}",
+                                         "options":  {
+
+                                                     }
+                                     }
+                  }
+              ],
+    "connections":  {
+                        "Webhook":  {
+                                        "main":  [
+                                                     [
+                                                         {
+                                                             "node":  "Validate Payload",
+                                                             "type":  "main",
+                                                             "index":  0
+                                                         }
+                                                     ]
+                                                 ]
+                                    },
+                        "Validate Payload":  {
+                                                 "main":  [
+                                                              [
+                                                                  {
+                                                                      "node":  "Build MIME (notifications@)",
+                                                                      "type":  "main",
+                                                                      "index":  0
+                                                                  }
+                                                              ],
+                                                              [
+                                                                  {
+                                                                      "node":  "Respond Error",
+                                                                      "type":  "main",
+                                                                      "index":  0
+                                                                  }
+                                                              ]
+                                                          ]
+                                             },
+                        "Build MIME (notifications@)":  {
+                                                            "main":  [
+                                                                         [
+                                                                             {
+                                                                                 "node":  "Send via Gmail API",
+                                                                                 "type":  "main",
+                                                                                 "index":  0
+                                                                             }
+                                                                         ]
+                                                                     ]
+                                                        },
+                        "Send via Gmail API":  {
+                                                   "main":  [
+                                                                [
+                                                                    {
+                                                                        "node":  "Respond Success",
+                                                                        "type":  "main",
+                                                                        "index":  0
+                                                                    }
+                                                                ],
+                                                                [
+                                                                    {
+                                                                        "node":  "Respond Error",
+                                                                        "type":  "main",
+                                                                        "index":  0
+                                                                    }
+                                                                ]
+                                                            ]
+                                               }
+                    },
+    "settings":  {
+                     "executionOrder":  "v1",
+                     "binaryMode":  "separate"
+                 },
+    "active":  false
+}
