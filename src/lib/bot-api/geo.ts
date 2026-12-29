@@ -38,7 +38,10 @@ function firstValidIp(raw: string | null | undefined): string | null {
  * Never trusts generic x-forwarded-for headers.
  */
 export function extractTrustedIp(headers: Headers): string | null {
-  const trustEdge = process.env.VERCEL === '1' || process.env.BOT_API_TRUST_EDGE_HEADERS === '1';
+  const trustEdge =
+    process.env.VERCEL === '1' ||
+    process.env.BOT_API_TRUST_EDGE_HEADERS === '1' ||
+    process.env.PORTAL_TRUST_EDGE_HEADERS === '1';
   if (!trustEdge) return null;
   return (
     firstValidIp(headers.get('x-vercel-forwarded-for')) ??
@@ -72,10 +75,10 @@ export function extractTrustedGeo(headers: Headers): TrustedGeoResult {
 }
 
 /**
- * Default Release 3A region rule: allow Philippines (PH) or US California (US-CA).
+ * Default region rule: allow Philippines (PH) or United States (US, all states).
  */
-export function isAllowedRegion(country: string | null, region: string | null): boolean {
-  return country === 'PH' || (country === 'US' && region === 'CA');
+export function isAllowedRegion(country: string | null): boolean {
+  return country === 'PH' || country === 'US';
 }
 
 function parseIpOrCidr(raw: string):
@@ -212,7 +215,7 @@ export function isOriginAllowed(
 }
 
 /**
- * Evaluate Release 3A geo-lock policy for a request, with optional per-key IP bypass.
+ * Evaluate geo-lock policy for a request, with optional per-key IP bypass.
  */
 export function evaluateGeoAccess(
   headers: Headers,
@@ -227,7 +230,7 @@ export function evaluateGeoAccess(
   if (!enforced) {
     return { ...geo, allowed: true, enforced: false, bypassedByIp: false };
   }
-  if (isAllowedRegion(geo.country, geo.region)) {
+  if (isAllowedRegion(geo.country)) {
     return { ...geo, allowed: true, enforced: true, bypassedByIp: false };
   }
   if (isIpAllowed(geo.ip, allowedIps)) {

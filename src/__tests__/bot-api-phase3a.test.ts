@@ -292,13 +292,14 @@ describe('Release 3A: migration, geo/IP controls, expiry, instant roll, auto-rev
     expect(sql.includes('ALTER TABLE public.api_audit_log ENABLE ROW LEVEL SECURITY')).toBe(true);
   });
 
-  it('evaluates PH and US-CA geo rules, cf-ipcountry fallback, IP/CIDR allowlists, and Origin allowlists', () => {
+  it('evaluates US and PH geo rules, cf-ipcountry fallback, IP/CIDR allowlists, and Origin allowlists', () => {
     process.env.VERCEL = '1';
 
     expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'PH' })).allowed).toBe(true);
     expect(evaluateGeoAccess(new Headers({ 'cf-ipcountry': 'ph' })).allowed).toBe(true);
     expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'US', 'x-vercel-ip-country-region': 'CA' })).allowed).toBe(true);
-    expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'US', 'x-vercel-ip-country-region': 'NY' })).allowed).toBe(false);
+    expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'US', 'x-vercel-ip-country-region': 'NY' })).allowed).toBe(true);
+    expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'US', 'x-vercel-ip-country-region': 'TX' })).allowed).toBe(true);
     expect(evaluateGeoAccess(new Headers({ 'x-vercel-ip-country': 'DE' })).allowed).toBe(false);
     expect(evaluateGeoAccess(new Headers()).allowed).toBe(false);
 
@@ -367,19 +368,28 @@ describe('Release 3A: migration, geo/IP controls, expiry, instant roll, auto-rev
     }));
     expect(caRes.status).toBe(200);
 
-    // US-NY without allowlisted IP returns 403 geo_restricted
+    // US-NY succeeds (all US states allowed)
     const nyRes = await handler(new Request('http://local/api/bot/v1/me', {
       headers: {
         Authorization: `Bearer ${gen.token}`,
         'x-vercel-ip-country': 'US',
         'x-vercel-ip-country-region': 'NY',
+      },
+    }));
+    expect(nyRes.status).toBe(200);
+
+    // GB without allowlisted IP returns 403 geo_restricted
+    const gbRes = await handler(new Request('http://local/api/bot/v1/me', {
+      headers: {
+        Authorization: `Bearer ${gen.token}`,
+        'x-vercel-ip-country': 'GB',
         'x-vercel-forwarded-for': '198.51.100.9',
       },
     }));
-    expect(nyRes.status).toBe(403);
-    expect((await nyRes.json()).error.code).toBe('geo_restricted');
+    expect(gbRes.status).toBe(403);
+    expect((await gbRes.json()).error.code).toBe('geo_restricted');
 
-    // Outside PH/US-CA with allowlisted IP succeeds
+    // Outside US/PH with allowlisted IP succeeds
     const ipBypassRes = await handler(new Request('http://local/api/bot/v1/me', {
       headers: {
         Authorization: `Bearer ${gen.token}`,
@@ -410,11 +420,11 @@ describe('Release 3A: migration, geo/IP controls, expiry, instant roll, auto-rev
     expect(badOrigin.status).toBe(403);
     expect(badOrigin.headers.has('Access-Control-Allow-Origin')).toBe(false);
 
-    expect(tables.api_audit_log.some((l) => l.outcome === 'geo_blocked' && l.country === 'US' && l.region === 'NY')).toBe(true);
+    expect(tables.api_audit_log.some((l) => l.outcome === 'geo_blocked' && l.country === 'GB')).toBe(true);
     expect(tables.api_audit_log.some((l) => l.outcome === 'allowed' && l.country === 'DE')).toBe(true);
   });
 
-  it('supports 30/60/90/365d custom expiration, rejects 0d/366d, and geo-blocks /api/profile/api-keys* outside PH/US-CA', async () => {
+  it('supports 30/60/90/365d custom expiration, rejects 0d/366d, and geo-blocks /api/profile/api-keys* outside US/PH', async () => {
     process.env.VERCEL = '1';
     const tables: Record<string, Row[]> = {
       users: [{ id: 10, name: 'Eng Lead', email: 'lead@romega.test', role: 'lead', is_active: 1, api_access_enabled: true }],
@@ -436,7 +446,7 @@ describe('Release 3A: migration, geo/IP controls, expiry, instant roll, auto-rev
     expect((await blocked.json()).code).toBe('geo_restricted');
     expect(tables.api_audit_log.some((l) => l.outcome === 'geo_blocked' && l.user_id === 10 && l.country === 'JP')).toBe(true);
 
-    // Valid presets 30d, 60d, 90d, 365d from PH and US-CA
+    // Valid presets 30d, 60d, 90d, 365d from US and PH
     for (const [idx, days] of [30, 60, 90, 365].entries()) {
       const res = await postKeys(jsonReq('http://local/api/profile/api-keys', 'POST', {
         label: `Key ${days}d`,
