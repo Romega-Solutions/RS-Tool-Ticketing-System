@@ -388,7 +388,7 @@ export function AdminApiKeysPanel({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--rs-primary-100) bg-(--rs-primary-50) px-4 py-3 text-sm text-(--rs-neutral-grey-700)">
         <span>
-          Leads, Admins, and the Founder can create personal read-only AI API keys from My Profile (geo-locked to PH &amp; California by default).
+          Leads, Admins, and the Founder can create personal read-only AI API keys from My Profile (geo-locked to US &amp; PH by default).
         </span>
         <div className="inline-flex rounded-lg border border-(--rs-neutral-grey-200) bg-white p-0.5">
           <button

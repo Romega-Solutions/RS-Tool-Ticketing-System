@@ -16,6 +16,10 @@ describe('proxy', () => {
     vi.clearAllMocks();
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    delete process.env.VERCEL;
+    delete process.env.PORTAL_ENFORCE_GEO;
+    delete process.env.PORTAL_GEO_ALLOWLIST_IPS;
+    delete process.env.PORTAL_TRUST_EDGE_HEADERS;
   });
 
   it('does not create a Supabase client when public Supabase envs are missing', async () => {

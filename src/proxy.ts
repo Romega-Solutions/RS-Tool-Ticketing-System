@@ -1,9 +1,30 @@
 import { createServerClient } from '@supabase/ssr';
 import { type NextRequest, NextResponse } from 'next/server';
+import {
+  createPortalGeoBlockedResponse,
+  evaluatePortalGeoAccess,
+  isPortalGeoExemptPath,
+} from '@/lib/portal-geo';
 import { hasSupabaseConfig } from '@/lib/supabase/config';
+
+function isProxyAuthBypassPath(pathname: string): boolean {
+  return (
+    pathname === '/api' || pathname.startsWith('/api/') ||
+    pathname === '/auth' || pathname.startsWith('/auth/') ||
+    pathname === '/guide' || pathname.startsWith('/guide/') ||
+    pathname === '/apply' || pathname.startsWith('/apply/')
+  );
+}
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+
+  if (!isPortalGeoExemptPath(pathname)) {
+    const geo = evaluatePortalGeoAccess(request.headers);
+    if (!geo.allowed) {
+      return createPortalGeoBlockedResponse(pathname);
+    }
+  }
 
   // App Router doesn't pass the current pathname to layouts, and Next.js 16
   // dropped the legacy `x-invoke-path` header. Forward it on the request so
@@ -15,6 +36,10 @@ export async function proxy(request: NextRequest) {
     headers.set('x-pathname', pathname);
     return NextResponse.next({ request: { headers } });
   };
+
+  if (isProxyAuthBypassPath(pathname)) {
+    return withPathname();
+  }
 
   let supabaseResponse = withPathname();
 
@@ -87,6 +112,6 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|images|api|auth|guide|apply).*)',
+    '/((?!_next/static|_next/image|favicon.ico|icon.png|images).*)',
   ],
 };
